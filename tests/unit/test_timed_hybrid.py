@@ -6,11 +6,14 @@ import pytest
 
 from hybrid_drive.contracts.motion import EgoMotion
 from hybrid_drive.contracts.planning import Candidate, CandidateSet
+from hybrid_drive.contracts.sensors import CameraSnapshot, SURROUND_ORDER, SurroundView
 from hybrid_drive.contracts.slow import RiskStatus, SlowRequest
 from hybrid_drive.contracts.trajectory import Pose2D, Trajectory
 from hybrid_drive.experiments.hybrid_replay import CandidateEvidence
 from hybrid_drive.experiments.object_time_hybrid import compare_timed_paths
 from hybrid_drive.fast.forecast_proposals import ForecastObject
+from hybrid_drive.geometry.camera import CameraCalibration
+from hybrid_drive.safety.physical_track_agreement import match_observed_tracks
 from hybrid_drive.safety.timed_contact import measure_timed_contacts
 from hybrid_drive.safety.timed_veto import ground_timed_alternatives
 
@@ -33,6 +36,17 @@ def roads():
 
 def request(plan):
     return SlowRequest('test-request',plan,0.,2.,plan.t_ref_s,'two-sources')
+
+
+def camera_evidence(plan, *, blank=None):
+    yy,xx=np.indices((60,80))
+    rgb=np.stack((60+2*xx,40+2*yy,xx+yy),axis=-1).astype(np.uint8)
+    if blank is not None:
+        rgb[:]=blank
+    cams=('CAM_F0','CAM_L0','CAM_R0','CAM_L2','CAM_R2','CAM_B0')
+    views=tuple(SurroundView(direction,CameraCalibration(cam,80,60,((60,0,40),(0,60,30),(0,0,1)),np.eye(4)),rgb)
+                for direction,cam in zip(SURROUND_ORDER,cams,strict=True))
+    return CameraSnapshot(plan.snapshot_id,round(plan.t_ref_s*1e6),np.eye(4),None,views,rig_id='test-rig')
 
 
 def test_common_initial_contact_is_neither_future_support_nor_unavoidable(roads):
@@ -83,15 +97,68 @@ def test_different_object_at_future_sample_invalidates_otherwise_beneficial_swit
 
 
 def test_no_supported_path_requires_matching_future_contact_from_both_sources(roads):
-    fast = measure_timed_contacts(roads,(actor('fast-box',8.),))
-    peer = measure_timed_contacts(roads,(actor('peer-box',8.),))
+    shared_actors=(actor('fast-box',8.),)
+    independent_actors=(actor('peer-box',8.),)
+    fast = measure_timed_contacts(roads,shared_actors)
+    peer = measure_timed_contacts(roads,independent_actors)
     names = ('maintain','brake')
-    audit = ground_timed_alternatives(request(roads),names,names,fast,peer,frozenset({'peer-box'}),frozenset())
+    pixels=('CAM_F0',(.3,.3,.5,.5))
+    agreement=match_observed_tracks(fast,peer,shared_actors,independent_actors,
+                                    {'fast-box':pixels},{'peer-box':pixels},snapshot=camera_evidence(roads))
+    audit = ground_timed_alternatives(request(roads),names,names,fast,peer,frozenset({'peer-box'}),frozenset(),agreement=agreement)
     assert audit.disposition=='no_supported_path'
     assert audit.unavoidable_future_times_s == (1.,1.5)
+    assert audit.blocking_witnesses[0].shared_actor_id=='fast-box'
+    assert audit.blocking_witnesses[0].independent_actor_id=='peer-box'
+    assert len(audit.blocking_witnesses[0].roi_rgb_sha256)==64
     stale = measure_timed_contacts(replace(roads, t_ref_s=8.), (actor('peer-box',8.),))
-    audit = ground_timed_alternatives(request(roads),names,names,fast,stale,frozenset({'peer-box'}),frozenset())
+    audit = ground_timed_alternatives(request(roads),names,names,fast,stale,frozenset({'peer-box'}),frozenset(),agreement=agreement)
     assert audit.disposition=='wrong_scene'
+
+
+@pytest.mark.parametrize(('other','pixels'), [
+    (actor('peer-box',8.,-1.),('CAM_F0',(.3,.3,.5,.5))),
+    (actor('peer-box',8.),('CAM_R0',(.3,.3,.5,.5))),
+    (actor('peer-box',8.,vx=.9),('CAM_F0',(.3,.3,.5,.5))),
+])
+def test_common_timestamp_is_not_proof_all_candidates_are_blocked(roads,other,pixels):
+    orig=(actor('fast-box',8.),)
+    adj=(other,)
+    fast,peer=measure_timed_contacts(roads,orig),measure_timed_contacts(roads,adj)
+    agreement=match_observed_tracks(fast,peer,orig,adj,{'fast-box':('CAM_F0',(.3,.3,.5,.5))},{'peer-box':pixels},
+                                    snapshot=camera_evidence(roads))
+    names=('maintain','brake')
+    audit=ground_timed_alternatives(request(roads),names,names,fast,peer,frozenset({'peer-box'}),frozenset(),agreement=agreement)
+    assert audit.disposition=='no_switch'
+    assert audit.result.status is RiskStatus.UNKNOWN
+    assert audit.unlinked_common_times_s
+    assert not audit.blocking_witnesses
+
+
+def test_ambiguous_nearby_actors_or_reused_ids_cannot_certify_path_loss(roads):
+    shared=(actor('fast-box',8.),)
+    peer=(actor('peer-a',8.),actor('peer-b',8.,.1))
+    a,b=measure_timed_contacts(roads,shared),measure_timed_contacts(roads,peer)
+    pixels=('CAM_F0',(.3,.3,.5,.5))
+    only_one_roi={'peer-a':pixels,'peer-b':('CAM_L0',pixels[1])}
+    ambiguity=match_observed_tracks(a,b,shared,peer,{'fast-box':pixels},only_one_roi,snapshot=camera_evidence(roads))
+    assert not ambiguity.matches
+    with pytest.raises(ValueError,match='substitute actors'):
+        match_observed_tracks(a,b,(actor('fast-box',19.),),peer,{'fast-box':pixels},only_one_roi,snapshot=camera_evidence(roads))
+
+
+@pytest.mark.parametrize(('height','blank'), [(1.,0),(1.,96),(6.,None)])
+def test_white_or_black_areas_and_overhead_objects_do_not_block_any_paths(roads,height,blank):
+    start=(replace(actor('shared',8.),center_xyz=(8.,0.,height)),)
+    other=(replace(actor('peer',8.),center_xyz=(8.,0.,height)),)
+    a,b=measure_timed_contacts(roads,start),measure_timed_contacts(roads,other)
+    roi=('CAM_F0',(.3,.3,.5,.5))
+    agreement=match_observed_tracks(a,b,start,other,{'shared':roi},{'peer':roi},snapshot=camera_evidence(roads,blank=blank))
+    order=('maintain','brake')
+    audit=ground_timed_alternatives(request(roads),order,order,a,b,frozenset({'peer'}),frozenset(),agreement=agreement)
+    assert audit.unlinked_common_times_s
+    assert not audit.blocking_witnesses
+    assert audit.result.status is RiskStatus.UNKNOWN
 
 
 def test_curved_path_uses_ego_axes_at_the_actual_pose():

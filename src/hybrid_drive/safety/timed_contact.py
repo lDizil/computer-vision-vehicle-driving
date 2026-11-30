@@ -1,6 +1,8 @@
 """Actor- and time-resolved sampled footprint evidence for a bound plan."""
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from hashlib import sha256
+import json
 
 import numpy as np
 
@@ -35,8 +37,10 @@ class ContactContrast:
 class TimedContacts:
     snapshot_id: str
     plan_sha256: str
+    ref_time_s: float
     candidate_ids: tuple[str, ...]
     actor_ids: tuple[str, ...]
+    actors_sha256: str
     times_s: tuple[float, ...]
     _samples: bytes = field(repr=False)
 
@@ -47,8 +51,8 @@ class TimedContacts:
         )
 
     def matches(self, plan: CandidateSet) -> bool:
-        return (self.snapshot_id, self.plan_sha256, self.candidate_ids, self.times_s) == (
-            plan.snapshot_id, plan.candidates_hash, tuple(c.candidate_id for c in plan.candidates),
+        return (self.snapshot_id, self.plan_sha256, self.ref_time_s, self.candidate_ids, self.times_s) == (
+            plan.snapshot_id, plan.candidates_hash, plan.t_ref_s, tuple(c.candidate_id for c in plan.candidates),
             tuple(np.r_[0.,plan.candidates[0].trajectory.times_s]),
         )
 
@@ -112,8 +116,15 @@ def measure_timed_contacts(plan: CandidateSet, actors) -> TimedContacts:
         blocks[np.abs(blocks)<=_TOUCH_TOL_M] = 0.
         if not np.isfinite(blocks).all():
             raise ValueError('Timed footprint geometry must be finite')
-    return TimedContacts(plan.snapshot_id, plan.candidates_hash, tuple(c.candidate_id for c in plan.candidates),
-                          tuple(actor.object_id for actor in measured), tuple(float(t) for t in times), blocks.tobytes())
+    return TimedContacts(plan.snapshot_id, plan.candidates_hash, plan.t_ref_s, tuple(c.candidate_id for c in plan.candidates),
+                          tuple(actor.object_id for actor in measured), actor_fingerprint(measured),
+                          tuple(float(t) for t in times), blocks.tobytes())
+
+
+def actor_fingerprint(actors):
+    body = json.dumps([asdict(actor) for actor in _ordered_objects(actors)], sort_keys=True,
+                      separators=(',',':'), allow_nan=False).encode()
+    return sha256(body).hexdigest()
 
 
 def _rotation(yaw):

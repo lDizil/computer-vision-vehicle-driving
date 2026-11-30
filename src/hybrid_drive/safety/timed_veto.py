@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from hybrid_drive.contracts.slow import RiskStatus, SlowRequest, SlowResult
+from hybrid_drive.safety.physical_track_agreement import BlockedPathsWitness, TrackAgreement
 from hybrid_drive.safety.timed_contact import ContactContrast, TimedContacts
 
 
@@ -27,6 +28,8 @@ class TimedVetoAudit:
     ranked_alternatives: tuple[AlternativeAudit, ...]
     common_initial_risk: bool
     unavoidable_future_times_s: tuple[float, ...]
+    unlinked_common_times_s: tuple[float, ...]
+    blocking_witnesses: tuple[BlockedPathsWitness, ...]
     disposition: str
     result: SlowResult
 
@@ -34,7 +37,7 @@ class TimedVetoAudit:
 def ground_timed_alternatives(
     request: SlowRequest, eligible: tuple[str, ...], slow_order: tuple[str, ...],
     shared: TimedContacts, independent: TimedContacts, visual_actor_ids: frozenset[str],
-    road_edges: frozenset[tuple[str, str]],
+    road_edges: frozenset[tuple[str, str]], *, agreement: TrackAgreement | None = None,
 ) -> TimedVetoAudit:
     """Try ranked alternatives without removing an unverified earlier path.
 
@@ -48,16 +51,24 @@ def ground_timed_alternatives(
     lead = eligible[0] if eligible else None
     if not shared.matches(plan) or not independent.matches(plan) or not visual_actor_ids<=set(independent.actor_ids):
         return _result(request,lead,'wrong_scene')
+    if agreement is not None and (agreement.shared is not shared or agreement.independent is not independent
+            or any(pair.independent_actor_id not in visual_actor_ids for pair in agreement.matches)):
+        return _result(request,lead,'wrong_scene')
     if not eligible:
         return _result(request,None,'no_eligible_path')
 
     initial = bool((shared.gaps[0,:,0]<=0.).any() or (independent.gaps[0,:,0]<=0.).any())
     common = tuple(sorted(shared.common_future_contacts(eligible,frozenset(shared.actor_ids)) &
                           independent.common_future_contacts(eligible,visual_actor_ids)))
-    if common:
-        return _result(request,lead,'no_supported_path',initial=initial,common=common)
+    witnesses = agreement.corroborated_blocks(eligible) if agreement is not None else ()
+    linked = tuple(sorted({w.t_s for w in witnesses}))
+    unlinked = tuple(sorted(set(common)-set(linked)))
+    if witnesses:
+        return _result(request,lead,'no_supported_path',initial=initial,
+                       common=linked,unlinked=unlinked,witnesses=witnesses)
     if slow_order[0]==lead:
-        return _result(request,lead,'no_switch',initial=initial,status=RiskStatus.NO_VETO)
+        status = RiskStatus.UNKNOWN if unlinked else RiskStatus.NO_VETO
+        return _result(request,lead,'no_switch',initial=initial,status=status,unlinked=unlinked)
 
     attempted = []
     all_shared = frozenset(shared.actor_ids)
@@ -71,8 +82,8 @@ def ground_timed_alternatives(
         verdict = _verdict(pairs)
         attempted.append(AlternativeAudit(alternative,verdict,pairs))
         if verdict=='supported':
-            return _result(request,lead,'applied',tuple(attempted),initial, status=RiskStatus.VETO,mask=prefix)
-    return _result(request,lead,'no_grounded_switch',tuple(attempted),initial)
+            return _result(request,lead,'applied',tuple(attempted),initial, status=RiskStatus.VETO,mask=prefix,unlinked=unlinked)
+    return _result(request,lead,'no_grounded_switch',tuple(attempted),initial,unlinked=unlinked)
 
 
 def _verdict(pairs: tuple[PairAudit, ...]) -> str:
@@ -91,7 +102,8 @@ def _verdict(pairs: tuple[PairAudit, ...]) -> str:
     return 'supported'
 
 
-def _result(request,lead,disposition,attempted=(),initial=False,*,common=(),status=RiskStatus.UNKNOWN,mask=()):
+def _result(request,lead,disposition,attempted=(),initial=False,*,common=(),unlinked=(),witnesses=(),
+            status=RiskStatus.UNKNOWN,mask=()):
     if status is RiskStatus.VETO:
         applied = attempted[-1]
         pair = applied.pairs[0]
@@ -99,9 +111,13 @@ def _result(request,lead,disposition,attempted=(),initial=False,*,common=(),stat
         text = (f'What if {applied.candidate_id!r} replaces {lead!r}? Independent track {witness.actor_id} '
                 f'at +{witness.t_s:g}s: sampled axis gap {witness.before_gap_m:.2f} → '
                 f'{witness.alternative_gap_m:.2f}m. This is a forecast, not verified clearance.')
+    elif witnesses:
+        witness = witnesses[0]
+        text = (f'Both versions predict a sampled contact for all alternatives at +{witness.t_s:g}s with linked '
+                f'tracks {witness.shared_actor_id} and {witness.independent_actor_id} in {witness.camera}.')
     else:
         text = f'Counterfactual comparison: {disposition}.'
     plan = request.plan
     result = SlowResult(request.request_id, plan.snapshot_id, plan.plan_id, plan.candidates_hash,
                         request.model_version,status,mask,text)
-    return TimedVetoAudit(lead,attempted,initial,common,disposition,result)
+    return TimedVetoAudit(lead,attempted,initial,common,unlinked,witnesses,disposition,result)
