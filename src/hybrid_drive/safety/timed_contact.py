@@ -94,6 +94,21 @@ class TimedContacts:
         common = ((selected<=0.).all(axis=0)&visual).any(axis=0)
         return frozenset(t for t,contact in zip(self.times_s[1:],common,strict=True) if contact)
 
+    def residual_risk(self,candidate_id: str,visible: frozenset[str],unlocalized_at_anchor: frozenset[str]) -> tuple[int,float]:
+        """Ordered sampled risk on the same actor set, not a safety certificate."""
+        gaps=self.gaps[self.candidate_ids.index(candidate_id)]
+        observed=np.array([name in visible for name in self.actor_ids],dtype=bool)[:,None]
+        uncertain=np.array([name in unlocalized_at_anchor for name in self.actor_ids],dtype=bool)[:,None]
+        continuing=np.logical_and.accumulate(gaps<=0.,axis=1)[:,1:]
+        observed=observed & ~(uncertain & continuing)
+        remaining=gaps[:,1:]
+        steps=int(((remaining<=0.) & observed).any(axis=0).sum())
+        # Clearance must use a common set across alternatives. Do not rank
+        # one candidate higher merely because it never exits an unresolved
+        # anchor overlap and consequently supplies no measured clearance.
+        observed_gaps=remaining[observed & ~uncertain]
+        return steps,-float(observed_gaps.min()) if len(observed_gaps) else 0.
+
     def actors_for_token_budget(self, budget: int) -> tuple[str, ...]:
         if budget<1:
             raise ValueError('The bridge must reserve space for at least one actor')

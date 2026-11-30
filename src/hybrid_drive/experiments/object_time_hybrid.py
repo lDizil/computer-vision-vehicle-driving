@@ -1,6 +1,7 @@
 """Two measured scene hypotheses in Slow, followed by an object/time veto."""
 
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 
 import torch
@@ -14,14 +15,19 @@ from hybrid_drive.experiments.anchor_visibility import unresolved_anchor_boxes
 from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS, _decision, CandidateEvidence, replay_plan
 from hybrid_drive.experiments.live_hybrid import OutOfPlanningEnvelope, _same_capture
 from hybrid_drive.fast.metric_bev import past_forward_speed
+from hybrid_drive.fast.scene_fast_runtime import FastSceneResult
 from hybrid_drive.fast.scene_payload import FastScene
 from hybrid_drive.neural.paired_scene_risk import RiskRequest
 from hybrid_drive.neural.scene_bridge import _MAX_ACTORS
-from hybrid_drive.neural.surround_features import route_surround_scene
+from hybrid_drive.neural.surround_features import SurroundFeatures, route_surround_scene
 from hybrid_drive.safety.arbiter import SafetyArbiter
-from hybrid_drive.safety.physical_track_agreement import match_observed_tracks
-from hybrid_drive.safety.timed_contact import measure_timed_contacts
-from hybrid_drive.safety.timed_veto import ground_timed_alternatives
+from hybrid_drive.safety.kinematics import check_kinematics
+from hybrid_drive.safety.physical_track_agreement import TrackAgreement, match_observed_tracks
+from hybrid_drive.safety.timed_contact import TimedContacts, measure_timed_contacts
+from hybrid_drive.safety.timed_veto import TimedVetoAudit, ground_timed_alternatives
+
+
+TIMED_MODEL_VERSION = 'two-visual-contexts-timed-v3'
 
 
 @dataclass(frozen=True)
@@ -33,12 +39,43 @@ class ObjectTimeComparison:
     slow_sources: dict
 
 
+@dataclass(frozen=True, eq=False)
+class PreparedObjectTime:
+    previous: CameraSnapshot
+    current: CameraSnapshot
+    features: SurroundFeatures
+    feature_version: int
+    forecast: FastSceneResult
+    plan: CandidateSet
+    motion: EgoMotion
+
+
+@dataclass(frozen=True)
+class _ScoredObservation:
+    shared_evidence: dict[str, CandidateEvidence]
+    independent_margins: dict[str, float] | None
+    shared: TimedContacts
+    independent: TimedContacts
+    visible: frozenset[str]
+    road_edges: frozenset[tuple[str,str]]
+    agreement: TrackAgreement
+    unlocalized_shared: frozenset[str]
+    unlocalized_independent: frozenset[str]
+    sources: dict
+
+    def ground(self,request,eligible,offered):
+        return ground_timed_alternatives(request,eligible,offered,self.shared,self.independent,self.visible,self.road_edges,
+                                         agreement=self.agreement,unlocalized_shared=self.unlocalized_shared,
+                                         unlocalized_independent=self.unlocalized_independent)
+
+
 class ObjectTimeHybrid:
     """Run the same learned relative head with independent visual priors.
 
     The two contexts borrow the same camera features, trajectory and road records.
     Independent boxes change only the second hypothesis, not Fast's plan or weights.
-    Experiment clocks are virtual; this does not qualify a wall-clock deadline.
+    ``compare`` is a recorded experiment. Live callers use ``prepare_fast``
+    and ``inspect`` independently and submit a fresh real-clock request.
     """
 
     def __init__(self, encoder, fast, risk, language, observer):
@@ -49,38 +86,72 @@ class ObjectTimeHybrid:
         self.observer = observer
 
     @torch.no_grad()
-    def compare(self, previous: CameraSnapshot, current: CameraSnapshot,
-                independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]]) -> ObjectTimeComparison:
+    def prepare_fast(self, previous: CameraSnapshot, current: CameraSnapshot) -> PreparedObjectTime:
+        """Produce the immutable plan without initializing the independent observation."""
         if previous.snapshot_id==current.snapshot_id:
             raise ValueError('A capture cannot be its own predecessor')
         velocity = past_forward_speed(current,previous)
         if not -.1<=velocity<=60:
             raise OutOfPlanningEnvelope('Forward speed is outside the frozen planning envelope')
+        prior_features = self.encoder.encode(previous)
+        features, output, _ = route_surround_scene(current,self.encoder,lambda f:self.fast(f,prior_features),lambda *_:None)
+        plan = _ordered_plan(output.scene,tuple(output.paired_road.ordered))
+        return PreparedObjectTime(previous,current,features,features.feature_maps._version,output,plan,
+                                  EgoMotion(max(0.,velocity),0.,0.,0.))
+
+    def compare(self, previous: CameraSnapshot, current: CameraSnapshot,
+                independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]], *,
+                prelabel_observer: Callable[...,dict] | None = None) -> ObjectTimeComparison:
+        ready = self.prepare_fast(previous,current)
+        e = self._observe_prepared(ready,independent_pair,prelabel_observer=prelabel_observer)
+        decisions = compare_timed_paths(ready.plan,ready.motion,e.shared_evidence,e.independent_margins,e.shared,e.independent,
+                                        e.visible,e.road_edges,agreement=e.agreement,unlocalized_shared=e.unlocalized_shared,
+                                        unlocalized_independent=e.unlocalized_independent)
+        return ObjectTimeComparison(ready.plan,ready.forecast.scene,ready.motion,decisions,e.sources)
+
+    def inspect(self,prepared: PreparedObjectTime, independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]],
+                request: SlowRequest) -> TimedVetoAudit:
+        """Return a bound reply; this worker never chooses a live action."""
+        if request.plan.candidates_hash!=prepared.plan.candidates_hash or request.model_version!=TIMED_MODEL_VERSION:
+            raise ValueError('Inspect only the actual requested prepared plan')
+        e = self._observe_prepared(prepared,independent_pair)
+        plan,motion = prepared.plan,prepared.motion
+        eligible = tuple(c.candidate_id for c in plan.candidates if check_kinematics(c.trajectory,motion,_LIMITS).within_limits)
+        _,offered = _rank_contexts(eligible,e.shared_evidence,e.independent_margins)
+        return e.ground(request,eligible,offered)
+
+    @torch.no_grad()
+    def _observe_prepared(self,ready,independent_pair,*,prelabel_observer=None):
+        features,output,plan,current = ready.features,ready.forecast,ready.plan,ready.current
+        if features.feature_maps._version!=ready.feature_version:
+            raise ValueError('Prepared Fast features were changed before Slow could inspect them')
         before, now = independent_pair()
-        _same_capture(previous,before)
+        _same_capture(ready.previous,before)
         _same_capture(current,now)
         actors, observer = self.observer.observe(before,now)
-        prior_features = self.encoder.encode(previous)
 
-        def slow(features, produced):
-            order = tuple(produced.paired_road.ordered)
-            plan = _ordered_plan(produced.scene,order)
-            witness = measure_timed_contacts(plan,actors)
-            initial = self._scores(features,produced.scene,order)
-            shared_rois = self._actor_regions(features,produced.scene,current)
-            alternate, peer_rois, alternative_sha, selected = None, {}, None, ()
-            if witness.actor_ids:
-                selected = witness.actors_for_token_budget(_MAX_ACTORS)
-                lookup = {actor.object_id:actor for actor in actors}
-                hypothesis = replace(produced.scene,boxes=tuple(lookup[key] for key in selected))
-                peer_rois = self._actor_regions(features,hypothesis,current)
-                if peer_rois:
-                    alternate = self._scores(features,hypothesis,order)
-                    alternative_sha = hypothesis.content_sha256
-            return plan,witness,initial,alternate,shared_rois,peer_rois,alternative_sha,selected
-
-        _, output, timed = route_surround_scene(current,self.encoder,lambda f:self.fast(f,prior_features),slow)
-        plan, independent, original, alternate, shared_rois, peer_rois, peer_scene_sha, selected = timed
+        shared_rois = self._actor_regions(features,output.scene,current)
+        independent = measure_timed_contacts(plan,actors)
+        hypothesis,alternate,peer_rois,peer_scene_sha,selected = None,None,{},None,()
+        if independent.actor_ids:
+            selected = independent.actors_for_token_budget(_MAX_ACTORS)
+            lookup = {actor.object_id:actor for actor in actors}
+            hypothesis = replace(output.scene,boxes=tuple(lookup[key] for key in selected))
+            peer_rois = self._actor_regions(features,hypothesis,current)
+        flag=None
+        if prelabel_observer is not None:
+            # Only observations and kinematics, before either Slow ranking.
+            # The flag is not an input to any of the control decisions.
+            flag=prelabel_observer(plan=plan,motion=ready.motion,limits=_LIMITS,previous=before,current=now,
+                                   actors=tuple(actors),observer_audit=deepcopy(observer),peer_rois=dict(peer_rois),
+                                   contacts=independent)
+        order=tuple(c.candidate_id for c in plan.candidates)
+        original=self._scores(features,output.scene,order)
+        if peer_rois:
+            alternate=self._scores(features,hypothesis,order)
+            peer_scene_sha=hypothesis.content_sha256
+        if features.feature_maps._version!=ready.feature_version:
+            raise ValueError('Slow modified the prepared Fast features in place')
         visible = frozenset(peer_rois)
         shared = measure_timed_contacts(plan,output.scene.boxes)
         agreement = match_observed_tracks(shared,independent,output.scene.boxes,actors,shared_rois,peer_rois,snapshot=current)
@@ -91,9 +162,6 @@ class ObjectTimeHybrid:
                     for key,value in original.items()}
         roads = frozenset((row.winner_id,row.right_id if row.left_id==row.winner_id else row.left_id)
                           for row in output.paired_road.comparisons if row.winner_id is not None)
-        motion = EgoMotion(max(0.,velocity),0.,0.,0.)
-        decisions = compare_timed_paths(plan,motion,evidence,alternate,shared,independent,visible,roads,agreement=agreement,
-                                        unlocalized_shared=frozenset(unsure_shared),unlocalized_independent=frozenset(unsure_peer))
         sources = {'shared_scene_sha256':output.scene.content_sha256,'independent_scene_sha256':peer_scene_sha,
                    'shared_margins':original,'independent_margins':alternate,'selected_peer_actors':selected,
                    'visual_actor_ids':sorted(visible),'independent_observed_tracks':len(independent.actor_ids),
@@ -101,7 +169,10 @@ class ObjectTimeHybrid:
                    'absolute_track_matches':[asdict(m) for m in agreement.matches],
                    'unlocalized_initial_shared':unsure_shared,'unlocalized_initial_independent':unsure_peer,
                    'absolute_track_source_sha256':agreement.snapshot_sha256}
-        return ObjectTimeComparison(plan,output.scene,motion,decisions,sources)
+        if prelabel_observer is not None:
+            sources['prelabel_observation']=flag
+        return _ScoredObservation(evidence,alternate,shared,independent,visible,roads,agreement,
+                                  frozenset(unsure_shared),frozenset(unsure_peer),sources)
 
     def _scores(self, features, scene, paths):
         logits, = self.risk([RiskRequest(features,scene,paths)],self.language)
@@ -126,14 +197,12 @@ def compare_timed_paths(plan, motion, shared_evidence, independent_margins, shar
     original = replay_plan(plan,motion,shared_evidence)
     ineligible = set(original['kinematic_rejections'])
     eligible = tuple(c.candidate_id for c in plan.candidates if c.candidate_id not in ineligible)
-    shared_margins = {name:row.risk_margin for name,row in shared_evidence.items()}
-    order = _fused_order(eligible,shared_margins,independent_margins)
+    order,offered = _rank_contexts(eligible,shared_evidence,independent_margins)
     rank = {name:i for i,name in enumerate(order)}
     relative = {name:replace(row,risk_margin=float(rank.get(name,len(rank)))) for name,row in shared_evidence.items()}
     unguarded = replay_plan(plan,motion,relative)['arms']['slow_unchecked']
 
-    offered = _alternative_order(eligible,order,shared_margins,independent_margins)
-    request = SlowRequest(f'{plan.plan_id}-timed',plan,0.,2.,plan.t_ref_s,'two-visual-contexts-timed-v3')
+    request = SlowRequest(f'{plan.plan_id}-timed',plan,0.,2.,plan.t_ref_s,TIMED_MODEL_VERSION)
     audit = ground_timed_alternatives(request,eligible,offered,shared,independent,visual,road_edges,agreement=agreement,
                                    unlocalized_shared=unlocalized_shared,unlocalized_independent=unlocalized_independent)
     applied = SafetyArbiter(_LIMITS,_BRAKING).decide(plan,motion,now_monotonic_s=1.,now_sim_s=plan.t_ref_s,
@@ -144,6 +213,12 @@ def compare_timed_paths(plan, motion, shared_evidence, independent_margins, shar
     return {'arms':{'fast':original['arms']['fast'],'original_slow':original['arms']['slow_unchecked'],
                     'dual_slow_unchecked':unguarded,'timed_hybrid':grounded},
             'joint_order':order,'audited_order':offered,'counterfactual':asdict(audit)}
+
+
+def _rank_contexts(eligible,shared_evidence,independent_margins):
+    shared_margins = {name:row.risk_margin for name,row in shared_evidence.items()}
+    order = _fused_order(eligible,shared_margins,independent_margins)
+    return order,_alternative_order(eligible,order,shared_margins,independent_margins)
 
 
 def _alternative_order(eligible, consensus_order, shared_margins, peer_margins):

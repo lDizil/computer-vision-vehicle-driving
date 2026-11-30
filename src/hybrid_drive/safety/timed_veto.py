@@ -20,6 +20,7 @@ class AlternativeAudit:
     candidate_id: str
     verdict: str
     pairs: tuple[PairAudit, ...]
+    residual_risk: tuple[tuple[int,float],tuple[int,float]] | None = None
 
 
 @dataclass(frozen=True)
@@ -85,11 +86,24 @@ def ground_timed_alternatives(
                            independent.compare(lead,alternative,visual_actor_ids,unlocalized_at_anchor=unlocalized_independent),
                            (lead,alternative) in road_edges),)
         verdict = _verdict(pairs)
-        attempted.append(AlternativeAudit(alternative,verdict,pairs))
+        residual=None
         if verdict=='supported':
-            return _result(request,lead,'applied',tuple(attempted),initial, status=RiskStatus.VETO,mask=(lead,),
-                           preferred=alternative,unlinked=unlinked)
+            residual=(shared.residual_risk(alternative,all_shared,unlocalized_shared),
+                      independent.residual_risk(alternative,visual_actor_ids,unlocalized_independent))
+        attempted.append(AlternativeAudit(alternative,verdict,pairs,residual))
+    supported=[a for a in attempted if a.residual_risk is not None]
+    for viable in supported:
+        if not any(_dominates(other.residual_risk,viable.residual_risk) for other in supported):
+            return _result(request,lead,'applied',tuple(attempted),initial,status=RiskStatus.VETO,mask=(lead,),
+                           preferred=viable.candidate_id,unlinked=unlinked)
     return _result(request,lead,'no_grounded_switch',tuple(attempted),initial,unlinked=unlinked)
+
+
+def _dominates(a,b):
+    # Each source orders contact-sample count first, then signed clearance.
+    # Don't trade a worse forecast in one source against the other. The
+    # original learned order breaks ties among remaining admissible choices.
+    return a!=b and a[0]<=b[0] and a[1]<=b[1]
 
 
 def _verdict(pairs: tuple[PairAudit, ...]) -> str:
@@ -115,7 +129,7 @@ def _verdict(pairs: tuple[PairAudit, ...]) -> str:
 def _result(request,lead,disposition,attempted=(),initial=False,*,common=(),unlinked=(),witnesses=(),
             status=RiskStatus.UNKNOWN,mask=(),preferred=None):
     if status is RiskStatus.VETO:
-        applied = attempted[-1]
+        applied = next(a for a in attempted if a.candidate_id==preferred)
         pair = applied.pairs[0]
         witness = pair.independent.removed or pair.independent.increased_gap
         text = (f'What if {applied.candidate_id!r} replaces {lead!r}? Independent track {witness.actor_id} '

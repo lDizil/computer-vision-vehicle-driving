@@ -239,3 +239,22 @@ def test_unresolved_initial_overlap_is_not_a_new_entry_or_positive_support():
     assert table.compare('brake','maintain',visible,unlocalized_at_anchor=visible).supports_switch is False
     repeat=table.compare('maintain','reentry',visible,unlocalized_at_anchor=visible)
     assert repeat.introduced is not None
+    assert table.residual_risk('maintain',visible,visible)==table.residual_risk('brake',visible,visible)==(0,0.)
+    assert table.residual_risk('reentry',visible,visible)[0]>0
+
+
+def test_veto_compares_residual_risk_after_the_first_supported_alternative():
+    plan=CandidateSet('portfolio','capture',1.,Pose2D(0.,0.,0.),(
+        path('lead',(3.,6.,9.,12.,15.)),path('partial',(2.5,5.,7.5,9.,10.5)),path('clear',(2.625,4.5,5.625,6.,6.)),
+    ))
+    ahead=(actor('observed-car',14.),)
+    measured=measure_timed_contacts(plan,ahead)
+    audit=ground_timed_alternatives(request(plan),('lead','partial','clear'),('partial','clear','lead'),
+                                  measured,measured,frozenset({'observed-car'}),frozenset())
+    evaluated={a.candidate_id:a for a in audit.ranked_alternatives}
+    assert set(evaluated)=={'partial','clear'}
+    assert all(a.verdict=='supported' for a in evaluated.values())
+    assert evaluated['partial'].residual_risk[1][0]==1
+    assert evaluated['clear'].residual_risk[1][0]==0
+    assert audit.result.preferred_candidate_id=='clear'
+    assert audit.result.vetoed_candidate_ids==('lead',)

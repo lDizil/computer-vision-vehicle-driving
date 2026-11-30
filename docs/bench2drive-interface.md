@@ -38,4 +38,14 @@ python -Bs scripts/bench2drive/verify_steering_loop.py
 
 28 тестов прошли. В идеальном замкнутом bicycle-стенде следующий сенсорный пакет после команды поворота показывал `y=+0,030 м`, а прямой — `0`. На идеальной дуге ошибка конца менее 1 см против 1,076 м при прямом управлении. Это подтверждение знака и обратной связи в фикстуре, не точность реального автомобиля и не результат CARLA.
 
-Чтобы запустить [Dev10 маршрут 3255](https://github.com/Thinklab-SJTU/Bench2Drive/blob/0.0.4/leaderboard/data/drivetransformer_bench2drive_dev10.xml#L86-L161) в `SENSORS`, нужны выделенный Linux GPU-стенд CARLA + AdditionalMaps, подтверждение частоты разрешённых датчиков и измеренные задняя ось, оптика рендера и steering curve, прерывание долгого обмена supervisor-ом и подключение MV worker с весами. Виртуальные часы офлайн-сравнения в эту связь не переносим.
+`FrameSupervisor` держит один доверенный локальный процесс с существующим wire на stdio. `exchange` использует один фактический абсолютный deadline для записи и чтения. После тайм-аута или чужого/обрезанного ответа этот worker помечается непригодным и не обслуживает следующий кадр. Создание процесса и его ожидание при завершении — вне бюджета обработки. Для руления обе стороны по-прежнему явно разрешают режим.
+
+```sh
+export PYTHONPATH="src:scripts/bench2drive" PYTHONDONTWRITEBYTECODE=1
+python -Bs -m unittest -v test_carla_frame_supervisor test_carla_navfix test_carla_adapter test_carla_steering
+python -Bs scripts/bench2drive/verify_frame_supervisor.py
+```
+
+39 тестов, включая 11 новых. В локальном mock-обмене полный пакет 34,56 МБ не блокирует обработчик бесконечно: при бюджете 120 мс заблокированная запись возвращает `deadline_expired` примерно за 122 мс. Это измерение на этой ОС, а не утверждение, что отказ всегда успеет до заданной границы. Просроченный ответ не может превратиться в команду следующего кадра. [Реальная локальная проверка Fast/Slow](hybrid-live-timing.md) измерялась отдельно на моделях, без CARLA.
+
+Чтобы запустить [Dev10 маршрут 3255](https://github.com/Thinklab-SJTU/Bench2Drive/blob/0.0.4/leaderboard/data/drivetransformer_bench2drive_dev10.xml#L86-L161) в `SENSORS`, нужны выделенный Linux GPU-стенд CARLA + AdditionalMaps, подтверждение частоты датчиков и измеренные задняя ось, оптика и steering curve, подключение реального MV worker с весами к transport-supervisor и полноценный reactive замер. Виртуальные часы офлайн-сравнения в эту связь не переносим.
