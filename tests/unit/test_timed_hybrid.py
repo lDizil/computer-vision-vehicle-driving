@@ -111,6 +111,9 @@ def test_no_supported_path_requires_matching_future_contact_from_both_sources(ro
     assert audit.blocking_witnesses[0].shared_actor_id=='fast-box'
     assert audit.blocking_witnesses[0].independent_actor_id=='peer-box'
     assert len(audit.blocking_witnesses[0].roi_rgb_sha256)==64
+    false_hint=ground_timed_alternatives(request(roads),names,names,fast,peer,frozenset({'peer-box'}),frozenset(),
+                        agreement=agreement,unlocalized_shared=frozenset({'fast-box'}))
+    assert false_hint.disposition=='wrong_scene'
     stale = measure_timed_contacts(replace(roads, t_ref_s=8.), (actor('peer-box',8.),))
     audit = ground_timed_alternatives(request(roads),names,names,fast,stale,frozenset({'peer-box'}),frozenset(),agreement=agreement)
     assert audit.disposition=='wrong_scene'
@@ -200,5 +203,39 @@ def test_both_contexts_participate_before_veto_without_changing_the_old_baseline
                               frozenset({'obstacle'}),frozenset())
     assert dual['arms']['fast']['selected_id'] == dual['arms']['original_slow']['selected_id'] == 'maintain'
     assert dual['arms']['dual_slow_unchecked']['selected_id']=='brake'
-    assert set(dual['arms']['timed_hybrid']['applied_veto_ids']) == {'maintain','ease'}
+    assert dual['arms']['timed_hybrid']['applied_veto_ids'] == ['maintain']
     assert dual['arms']['timed_hybrid']['selected_id']=='brake'
+    assert dual['counterfactual']['result']['preferred_candidate_id']=='brake'
+
+
+def test_single_context_can_offer_an_alternative_but_cannot_apply_it_alone():
+    plan=CandidateSet('alternatives','capture',1.,Pose2D(0.,0.,0.),(
+        path('maintain',(3.,6.,9.,12.,15.)),path('brake',(2.625,4.5,5.625,6.,6.)),
+    ))
+    no_actors=measure_timed_contacts(plan,())
+    peer=measure_timed_contacts(plan,(actor('visible-car',14.),))
+    base={'maintain':CandidateEvidence(1.,None,None),'brake':CandidateEvidence(0.,None,None)}
+    peer_scores={'maintain':0.,'brake':1.}
+    motion=EgoMotion(6.,0.,0.,0.)
+    described=compare_timed_paths(plan,motion,base,peer_scores,no_actors,peer,frozenset({'visible-car'}),frozenset())
+    assert described['arms']['dual_slow_unchecked']['selected_id']=='maintain'
+    assert described['arms']['timed_hybrid']['selected_id']=='brake'
+    withheld=compare_timed_paths(plan,motion,base,peer_scores,no_actors,no_actors,frozenset(),frozenset())
+    assert withheld['arms']['timed_hybrid']['selected_id']=='maintain'
+
+
+def test_unresolved_initial_overlap_is_not_a_new_entry_or_positive_support():
+    plan=CandidateSet('episode','capture',1.,Pose2D(0.,0.,0.),(
+        path('maintain',(2.,4.,6.,8.,10.)),path('brake',(1.,2.,2.,3.,5.)),path('reentry',(5.,1.,1.,4.,8.)),
+    ))
+    table=measure_timed_contacts(plan,(actor('existing',2.),))
+    visible=frozenset({'existing'})
+    observed=table.compare('maintain','brake',visible)
+    assert observed.introduced is None
+    assert observed.prolonged_initial_contact.t_s==1.5
+    pending=table.compare('maintain','brake',visible,unlocalized_at_anchor=visible)
+    assert pending.introduced is None and pending.prolonged_initial_contact is None
+    assert pending.unresolved_initial_contact is not None
+    assert table.compare('brake','maintain',visible,unlocalized_at_anchor=visible).supports_switch is False
+    repeat=table.compare('maintain','reentry',visible,unlocalized_at_anchor=visible)
+    assert repeat.introduced is not None

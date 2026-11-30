@@ -10,6 +10,7 @@ from re import fullmatch
 import numpy as np
 from PIL import Image
 
+from carla_steering import SimulatorSteeringProfile, request_steering
 from carla_wire import (
     CAMERA_MOUNTS, CAMERA_NAMES, CAMERA_SHAPE, FOV_DEG, FRAME_PERIOD_US, HEIGHT, WIDTH,
     ControlReply, FrameStamp, RawObservation, stop_reply,
@@ -111,8 +112,8 @@ class SensorHistory:
 
 def translate_control(current: SensorObservation, expected_plan: CandidateSet | None,
                       bound: BoundDecision | None, *, opened_s: float, now_s: float, deadline_s: float,
-                      limits: KinematicLimits) -> ControlReply:
-    """Issue one normalized longitudinal command, nowhere outside the simulated loop.
+                      limits: KinematicLimits, steering_profile: SimulatorSteeringProfile | None = None) -> ControlReply:
+    """Issue one normalized command, nowhere outside the simulated loop.
 
     The caller supplies the active candidate set and trusted monotonic window.
     Nothing is applied to a vehicle if this function cannot verify the binding.
@@ -164,9 +165,18 @@ def translate_control(current: SensorObservation, expected_plan: CandidateSet | 
             or not check_kinematics(trajectory, motion, limits).within_limits):
         return stop("inadmissible")
     command = _longitudinal_command(trajectory, motion)
+    if steering_profile is not None and not isinstance(steering_profile, SimulatorSteeringProfile):
+        return stop("controller_scope")
+    if command is None and steering_profile is not None:
+        steering = request_steering(trajectory, motion, steering_profile)
+        if steering is not None:
+            effort = _longitudinal_effort(steering.first_interval_arc_m, motion, trajectory.interval_s, slack=0.)
+            if effort is not None:
+                command = (steering.ue_steer, *effort)
     if command is None:
         return stop("controller_scope")
-    return ControlReply(current.stamp, current.source_sha256, "candidate", command)
+    return ControlReply(current.stamp, current.source_sha256, "candidate", command,
+                        allow_steering=steering_profile is not None)
 
 
 def _plan_matches_observation(plan, snapshot):
@@ -186,15 +196,20 @@ def _longitudinal_command(trajectory, motion):
             or np.any(np.abs(poses[:, 1:]) > 1e-8)
             or poses[0, 0] < 0 or np.any(np.diff(poses[:, 0]) < -1e-8)):
         return None
-    acceleration = 2. * (float(poses[0, 0]) - dt * motion.vx_mps) / dt**2
+    effort = _longitudinal_effort(float(poses[0, 0]), motion, dt, slack=1e-8)
+    return None if effort is None else (0., *effort)
+
+
+def _longitudinal_effort(distance, motion, dt, *, slack):
+    acceleration = 2. * (distance - dt * motion.vx_mps) / dt**2
     # Bench2Drive gains must be measured on its ego vehicle; these are prototype gains.
-    if not -6. - 1e-8 <= acceleration <= 2. + 1e-8:
+    if not -6. - slack <= acceleration <= 2. + slack:
         return None
     if abs(acceleration) <= 1e-8:
-        return (0., 0., 0.)
+        return (0., 0.)
     if acceleration > 0:
-        return (0., min(acceleration / 2., 1.), 0.)
-    return (0., 0., min(-acceleration / 6., 1.))
+        return (min(acceleration / 2., 1.), 0.)
+    return (0., min(-acceleration / 6., 1.))
 
 
 def _snapshot_pair(packet, rig, rig_id):

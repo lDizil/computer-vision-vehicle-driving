@@ -27,6 +27,8 @@ class ContactContrast:
     increased_gap: ContactWitness | None
     deepened_contact: ContactWitness | None
     initial_overlap_actors: tuple[str, ...]
+    prolonged_initial_contact: ContactWitness | None
+    unresolved_initial_contact: ContactWitness | None
 
     @property
     def supports_switch(self) -> bool:
@@ -56,7 +58,8 @@ class TimedContacts:
             tuple(np.r_[0.,plan.candidates[0].trajectory.times_s]),
         )
 
-    def compare(self, before_id: str, alternative_id: str, visible: frozenset[str]) -> ContactContrast:
+    def compare(self, before_id: str, alternative_id: str, visible: frozenset[str], *,
+                unlocalized_at_anchor: frozenset[str] = frozenset()) -> ContactContrast:
         """Use the same actor at the same future instant in both trajectories.
 
         Only vision-supported actors may justify a change. A predicted new
@@ -67,12 +70,20 @@ class TimedContacts:
         b, a = before[:,1:], alternative[:,1:]
         visual = np.array([actor in visible for actor in self.actor_ids], dtype=bool)[:,None]
         initial = tuple(actor for actor,gap in zip(self.actor_ids,before[:,0],strict=True) if gap<=0.)
+        if not unlocalized_at_anchor<=set(initial):
+            raise ValueError('Only a demonstrated overlap at the common anchor may be unresolved')
+        unlocalized = np.array([actor in unlocalized_at_anchor for actor in self.actor_ids],dtype=bool)[:,None]
+        continuing = np.logical_and.accumulate(alternative<=0.,axis=1)[:,1:]
+        adverse = (b>0.) & (a<=0.)
+        unresolved = continuing & unlocalized
         return ContactContrast(
-            self._first((b>0.) & (a<=0.), b, a),
-            self._first((b<=0.) & (a>0.) & visual, b, a),
-            self._first((b>0.) & (b<=1.) & (a-b>=.5) & visual, b, a),
-            self._first((b<=0.) & (a<=0.) & (b-a>=.5), b, a),
+            self._first(adverse & ~continuing, b, a),
+            self._first((b<=0.) & (a>0.) & visual & ~unlocalized, b, a),
+            self._first((b>0.) & (b<=1.) & (a-b>=.5) & visual & ~unlocalized, b, a),
+            self._first((b<=0.) & (a<=0.) & (b-a>=.5) & ~unresolved, b, a),
             initial,
+            self._first(adverse & continuing & ~unlocalized,b,a),
+            self._first((adverse | ((b<=0.) & (b-a>=.5))) & unresolved,b,a),
         )
 
     def common_future_contacts(self, candidate_ids: tuple[str, ...], visible: frozenset[str]) -> frozenset[float]:

@@ -54,6 +54,7 @@ class SlowResult:
     status: RiskStatus
     vetoed_candidate_ids: tuple[str, ...] = ()
     explanation: str | None = None
+    preferred_candidate_id: str | None = None
 
     def __post_init__(self):
         for name in ("request_id", "snapshot_id", "plan_id", "model_version"):
@@ -72,6 +73,10 @@ class SlowResult:
             raise ValueError("Only VETO results must name one or more vetoed candidates")
         if self.explanation is not None and not isinstance(self.explanation, str):
             raise ValueError("explanation must be a string or None")
+        if self.preferred_candidate_id is not None:
+            identifier(self.preferred_candidate_id,"preferred_candidate_id")
+            if self.status is not RiskStatus.VETO or len(vetoed)!=1 or self.preferred_candidate_id in vetoed:
+                raise ValueError('A grounded alternative must replace exactly one current recommendation')
         object.__setattr__(self, "vetoed_candidate_ids", vetoed)
 
     def validate_for(self, request: SlowRequest) -> None:
@@ -90,3 +95,5 @@ class SlowResult:
         known_ids = {value.candidate_id for value in request.plan.candidates}
         if any(value not in known_ids for value in self.vetoed_candidate_ids):
             raise ValueError("Result vetoes an unknown candidate_id")
+        if self.preferred_candidate_id is not None and self.preferred_candidate_id not in known_ids:
+            raise ValueError('The grounded alternative must belong to the same plan')

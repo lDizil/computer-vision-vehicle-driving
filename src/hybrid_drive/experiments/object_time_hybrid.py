@@ -10,6 +10,7 @@ from hybrid_drive.contracts.motion import EgoMotion
 from hybrid_drive.contracts.planning import CandidateSet
 from hybrid_drive.contracts.sensors import CameraSnapshot
 from hybrid_drive.contracts.slow import SlowRequest
+from hybrid_drive.experiments.anchor_visibility import unresolved_anchor_boxes
 from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS, _decision, CandidateEvidence, replay_plan
 from hybrid_drive.experiments.live_hybrid import OutOfPlanningEnvelope, _same_capture
 from hybrid_drive.fast.metric_bev import past_forward_speed
@@ -83,18 +84,22 @@ class ObjectTimeHybrid:
         visible = frozenset(peer_rois)
         shared = measure_timed_contacts(plan,output.scene.boxes)
         agreement = match_observed_tracks(shared,independent,output.scene.boxes,actors,shared_rois,peer_rois,snapshot=current)
+        unsure_shared=unresolved_anchor_boxes(shared,output.scene.boxes,current)
+        unsure_peer=unresolved_anchor_boxes(independent,actors,current)
         geometry = {row.candidate_id:row for row in output.base.diagnostics}
         evidence = {key:CandidateEvidence(value,geometry[key].first_overlap_s,geometry[key].min_axis_gap_m)
                     for key,value in original.items()}
         roads = frozenset((row.winner_id,row.right_id if row.left_id==row.winner_id else row.left_id)
                           for row in output.paired_road.comparisons if row.winner_id is not None)
         motion = EgoMotion(max(0.,velocity),0.,0.,0.)
-        decisions = compare_timed_paths(plan,motion,evidence,alternate,shared,independent,visible,roads,agreement=agreement)
+        decisions = compare_timed_paths(plan,motion,evidence,alternate,shared,independent,visible,roads,agreement=agreement,
+                                        unlocalized_shared=frozenset(unsure_shared),unlocalized_independent=frozenset(unsure_peer))
         sources = {'shared_scene_sha256':output.scene.content_sha256,'independent_scene_sha256':peer_scene_sha,
                    'shared_margins':original,'independent_margins':alternate,'selected_peer_actors':selected,
                    'visual_actor_ids':sorted(visible),'independent_observed_tracks':len(independent.actor_ids),
                    'independent_snapshot_sha256':now.content_sha256,'independent_status':observer['status'],
                    'absolute_track_matches':[asdict(m) for m in agreement.matches],
+                   'unlocalized_initial_shared':unsure_shared,'unlocalized_initial_independent':unsure_peer,
                    'absolute_track_source_sha256':agreement.snapshot_sha256}
         return ObjectTimeComparison(plan,output.scene,motion,decisions,sources)
 
@@ -117,7 +122,7 @@ def _ordered_plan(scene: FastScene, order: tuple[str, ...]) -> CandidateSet:
 
 
 def compare_timed_paths(plan, motion, shared_evidence, independent_margins, shared, independent, visual, road_edges, *,
-                        agreement=None):
+                        agreement=None,unlocalized_shared=frozenset(),unlocalized_independent=frozenset()):
     original = replay_plan(plan,motion,shared_evidence)
     ineligible = set(original['kinematic_rejections'])
     eligible = tuple(c.candidate_id for c in plan.candidates if c.candidate_id not in ineligible)
@@ -127,8 +132,10 @@ def compare_timed_paths(plan, motion, shared_evidence, independent_margins, shar
     relative = {name:replace(row,risk_margin=float(rank.get(name,len(rank)))) for name,row in shared_evidence.items()}
     unguarded = replay_plan(plan,motion,relative)['arms']['slow_unchecked']
 
-    request = SlowRequest(f'{plan.plan_id}-timed',plan,0.,2.,plan.t_ref_s,'two-visual-contexts-timed-v2')
-    audit = ground_timed_alternatives(request,eligible,order,shared,independent,visual,road_edges,agreement=agreement)
+    offered = _alternative_order(eligible,order,shared_margins,independent_margins)
+    request = SlowRequest(f'{plan.plan_id}-timed',plan,0.,2.,plan.t_ref_s,'two-visual-contexts-timed-v3')
+    audit = ground_timed_alternatives(request,eligible,offered,shared,independent,visual,road_edges,agreement=agreement,
+                                   unlocalized_shared=unlocalized_shared,unlocalized_independent=unlocalized_independent)
     applied = SafetyArbiter(_LIMITS,_BRAKING).decide(plan,motion,now_monotonic_s=1.,now_sim_s=plan.t_ref_s,
                                            request=request,result=audit.result,received_at_monotonic_s=1.)
     grounded = _decision(applied)
@@ -136,7 +143,20 @@ def compare_timed_paths(plan, motion, shared_evidence, independent_margins, shar
         grounded.update(status='no_supported_path',selected_id=None)
     return {'arms':{'fast':original['arms']['fast'],'original_slow':original['arms']['slow_unchecked'],
                     'dual_slow_unchecked':unguarded,'timed_hybrid':grounded},
-            'joint_order':order,'counterfactual':asdict(audit)}
+            'joint_order':order,'audited_order':offered,'counterfactual':asdict(audit)}
+
+
+def _alternative_order(eligible, consensus_order, shared_margins, peer_margins):
+    if not eligible or peer_margins is None:
+        return consensus_order
+    lead=eligible[0]
+    before=consensus_order[:consensus_order.index(lead)]
+    proposed=set(before)
+    for margins in (shared_margins,peer_margins):
+        proposed.update(name for name in eligible if margins[name]<margins[lead])
+    # A preference in either context asks a question; only the checked
+    # object/time geometry can nominate the alternative in the arbiter.
+    return tuple(name for name in consensus_order if name in proposed)+tuple(name for name in consensus_order if name not in proposed)
 
 
 def _fused_order(eligible, first, second):

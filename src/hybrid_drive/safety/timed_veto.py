@@ -38,8 +38,9 @@ def ground_timed_alternatives(
     request: SlowRequest, eligible: tuple[str, ...], slow_order: tuple[str, ...],
     shared: TimedContacts, independent: TimedContacts, visual_actor_ids: frozenset[str],
     road_edges: frozenset[tuple[str, str]], *, agreement: TrackAgreement | None = None,
+    unlocalized_shared: frozenset[str] = frozenset(), unlocalized_independent: frozenset[str] = frozenset(),
 ) -> TimedVetoAudit:
-    """Try ranked alternatives without removing an unverified earlier path.
+    """Nominate one supported alternative without vetoing unrelated options.
 
     Geometry is only a constant-velocity hypothesis at sampled time points.
     A textual statement or a common current overlap cannot authorize an action.
@@ -56,11 +57,16 @@ def ground_timed_alternatives(
         return _result(request,lead,'wrong_scene')
     if not eligible:
         return _result(request,None,'no_eligible_path')
+    for source,pending in ((shared,unlocalized_shared),(independent,unlocalized_independent)):
+        anchor_ids={name for name,gap in zip(source.actor_ids,source.gaps[0,:,0],strict=True) if gap<=0.}
+        if not pending<=anchor_ids:
+            return _result(request,lead,'wrong_scene')
 
     initial = bool((shared.gaps[0,:,0]<=0.).any() or (independent.gaps[0,:,0]<=0.).any())
     common = tuple(sorted(shared.common_future_contacts(eligible,frozenset(shared.actor_ids)) &
                           independent.common_future_contacts(eligible,visual_actor_ids)))
-    witnesses = agreement.corroborated_blocks(eligible) if agreement is not None else ()
+    witnesses = tuple(w for w in agreement.corroborated_blocks(eligible)
+                      if w.shared_actor_id not in unlocalized_shared and w.independent_actor_id not in unlocalized_independent) if agreement else ()
     linked = tuple(sorted({w.t_s for w in witnesses}))
     unlinked = tuple(sorted(set(common)-set(linked)))
     if witnesses:
@@ -75,14 +81,14 @@ def ground_timed_alternatives(
     for alternative in slow_order:
         if alternative==lead:
             break
-        prefix = eligible[:eligible.index(alternative)]
-        pairs = tuple(PairAudit(name,shared.compare(name,alternative,all_shared),
-                               independent.compare(name,alternative,visual_actor_ids),(name,alternative) in road_edges)
-                      for name in prefix)
+        pairs = (PairAudit(lead,shared.compare(lead,alternative,all_shared,unlocalized_at_anchor=unlocalized_shared),
+                           independent.compare(lead,alternative,visual_actor_ids,unlocalized_at_anchor=unlocalized_independent),
+                           (lead,alternative) in road_edges),)
         verdict = _verdict(pairs)
         attempted.append(AlternativeAudit(alternative,verdict,pairs))
         if verdict=='supported':
-            return _result(request,lead,'applied',tuple(attempted),initial, status=RiskStatus.VETO,mask=prefix,unlinked=unlinked)
+            return _result(request,lead,'applied',tuple(attempted),initial, status=RiskStatus.VETO,mask=(lead,),
+                           preferred=alternative,unlinked=unlinked)
     return _result(request,lead,'no_grounded_switch',tuple(attempted),initial,unlinked=unlinked)
 
 
@@ -91,10 +97,14 @@ def _verdict(pairs: tuple[PairAudit, ...]) -> str:
         return 'fast_road_conflict'
     if any(p.shared.introduced for p in pairs):
         return 'fast_new_contact'
+    if any(p.shared.prolonged_initial_contact for p in pairs):
+        return 'fast_initial_contact_persists'
     if any(p.shared.deepened_contact for p in pairs):
         return 'fast_deeper_contact'
     if any(p.independent.introduced for p in pairs):
         return 'independent_new_contact'
+    if any(p.independent.prolonged_initial_contact for p in pairs):
+        return 'independent_initial_contact_persists'
     if any(p.independent.deepened_contact for p in pairs):
         return 'independent_deeper_contact'
     if not all(p.independent.supports_switch for p in pairs):
@@ -103,7 +113,7 @@ def _verdict(pairs: tuple[PairAudit, ...]) -> str:
 
 
 def _result(request,lead,disposition,attempted=(),initial=False,*,common=(),unlinked=(),witnesses=(),
-            status=RiskStatus.UNKNOWN,mask=()):
+            status=RiskStatus.UNKNOWN,mask=(),preferred=None):
     if status is RiskStatus.VETO:
         applied = attempted[-1]
         pair = applied.pairs[0]
@@ -119,5 +129,5 @@ def _result(request,lead,disposition,attempted=(),initial=False,*,common=(),unli
         text = f'Counterfactual comparison: {disposition}.'
     plan = request.plan
     result = SlowResult(request.request_id, plan.snapshot_id, plan.plan_id, plan.candidates_hash,
-                        request.model_version,status,mask,text)
+                        request.model_version,status,mask,text,preferred_candidate_id=preferred)
     return TimedVetoAudit(lead,attempted,initial,common,unlinked,witnesses,disposition,result)

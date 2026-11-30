@@ -67,6 +67,41 @@ def assert_ignored(decision, disposition, req):
     np.testing.assert_array_equal(decision.trajectory.poses, [[x, 0, 0] for x in range(1, 6)])
 
 
+def test_grounded_preference_does_not_veto_unrelated_alternatives():
+    active=plan(candidates=(Candidate('first',trajectory()),Candidate('middle',trajectory(heading=.1)),
+                            Candidate('chosen',trajectory(heading=.2))))
+    req=request(active)
+    reply=result(req,preferred_candidate_id='chosen')
+    selected=decide(active,request=req,result=reply,received_at_monotonic_s=10.5)
+    assert selected.selection.candidate_id=='chosen'
+    assert [a.candidate_id for a in selected.selection.assessments if a.vetoed]==['first']
+    assert_ignored(decide(active,request=req,result=reply,now_monotonic_s=13,received_at_monotonic_s=10.5),
+                   SlowDisposition.DEADLINE_EXCEEDED,req)
+
+
+def test_preference_and_veto_are_discarded_together_if_candidate_became_ineligible():
+    active=plan(candidates=(Candidate('first',trajectory()),Candidate('bad',trajectory((2,20,20,20,20)))))
+    req=request(active)
+    assert_ignored(decide(active,request=req,result=result(req,preferred_candidate_id='bad'),received_at_monotonic_s=10.5),
+                   SlowDisposition.PREFERENCE_INELIGIBLE,req)
+
+
+def test_nomination_cannot_replace_the_new_fast_lead_at_the_same_plan_hash():
+    def profile(name,speed):
+        return Candidate(name,trajectory(tuple(speed*.5*i for i in range(1,6))))
+
+    active=plan(candidates=(profile('first',2.5),profile('new-lead',2.),profile('chosen',2.2)))
+    req=request(active)
+    reply=result(req,preferred_candidate_id='chosen')
+    stronger=SafetyArbiter(KinematicLimits(.5,10,5,20),BrakingConfig(2,2))
+    previous=decide(active,stronger,motion=EgoMotion(2.1,0.,0.,0.),request=req,result=reply,received_at_monotonic_s=10.5)
+    assert previous.slow.used and previous.selection.candidate_id=='chosen'
+    current=decide(active,stronger,motion=EgoMotion(1.5,0.,0.,0.),request=req,result=reply,received_at_monotonic_s=10.5)
+    assert current.selection.candidate_id=='new-lead'
+    assert current.slow.disposition is SlowDisposition.PREFERENCE_INELIGIBLE
+    assert not any(a.vetoed for a in current.selection.assessments)
+
+
 @pytest.mark.parametrize("changes,disposition", [
     ({"request": None, "result": {"status": "VETO"}}, SlowDisposition.NOT_REQUESTED),
     ({"now_monotonic_s": math.nextafter(10, 0), "result": None}, SlowDisposition.INVALID_TIMING),

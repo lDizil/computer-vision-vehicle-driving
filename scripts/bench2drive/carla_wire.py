@@ -1,6 +1,6 @@
 """Pinned CARLA SENSORS packets over caller-owned local streams; Python 3.7 stdlib only."""
 
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from hashlib import sha256
 import json
 from math import isfinite
@@ -106,15 +106,17 @@ class ControlReply:
     source_sha256: str
     status: str
     control: Tuple[float, ...]  # UE steer, throttle, brake
+    allow_steering: InitVar[bool] = False
 
-    def __post_init__(self):
+    def __post_init__(self, allow_steering):
         if not isinstance(self.stamp, FrameStamp) or not _digest(self.source_sha256):
             raise ValueError("Missing reply binding to the raw request")
         if type(self.status) is not str or self.status not in _STATUS:
             raise ValueError("Invalid simulator controller disposition")
         steer, throttle, brake = _numbers(self.control, 3, 1.)
-        if steer != 0 or throttle < 0 or brake < 0 or (throttle > 0 and brake > 0):
-            raise ValueError("Unexpected simulator command for the longitudinal pilot")
+        if (type(allow_steering) is not bool or (steer != 0 and not allow_steering) or throttle < 0 or brake < 0
+                or (throttle > 0 and brake > 0)):
+            raise ValueError("Simulator command exceeds the enabled controller scope")
         if self.status != "candidate" and (steer, throttle, brake) != _STOP:
             raise ValueError("Non-candidate output must use the explicit simulator stop command")
         object.__setattr__(self, "control", (steer, throttle, brake))
@@ -181,14 +183,15 @@ def write_reply(stream, reply):
     _write_header(stream, _REPLY_MAGIC, header)
 
 
-def read_reply(stream):
+def read_reply(stream, *, allow_steering=False):
     header = _read_header(stream, _REPLY_MAGIC, _REPLY_KEYS)
     if header is None:
         return None
     digest = header.pop("sha256")
     if not _digest(digest) or sha256(_canonical(header)).hexdigest() != digest:
         raise ValueError("Simulator control reply failed SHA-256 verification")
-    return ControlReply(_stamp(header), header["source_sha256"], header["status"], header["control"])
+    return ControlReply(_stamp(header), header["source_sha256"], header["status"], header["control"],
+                        allow_steering=allow_steering)
 
 
 def stop_reply(stamp, source_sha256, status):
@@ -197,7 +200,7 @@ def stop_reply(stamp, source_sha256, status):
     return ControlReply(stamp, source_sha256, status, _STOP)
 
 
-def resolve_reply(stamp, source_sha256, reply, *, received_s, deadline_s):
+def resolve_reply(stamp, source_sha256, reply, *, received_s, deadline_s, allow_steering=False):
     """Receiver-side last check before creating a simulated VehicleControl."""
     if not (_real(received_s, 1e12) and _real(deadline_s, 1e12) and 0 <= received_s and 0 <= deadline_s):
         return stop_reply(stamp, source_sha256, "invalid_timing")
@@ -207,6 +210,8 @@ def resolve_reply(stamp, source_sha256, reply, *, received_s, deadline_s):
         return stop_reply(stamp, source_sha256, "no_decision")
     if reply.stamp != stamp or reply.source_sha256 != source_sha256:
         return stop_reply(stamp, source_sha256, "stale_frame")
+    if reply.control[0] != 0. and allow_steering is not True:
+        return stop_reply(stamp, source_sha256, "controller_scope")
     return reply
 
 

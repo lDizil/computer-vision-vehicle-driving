@@ -24,6 +24,7 @@ class SlowDisposition(str, Enum):
     INVALID_TIMING = "invalid_timing"
     UNKNOWN_RESULT = "unknown_result"
     APPLIED = "applied"
+    PREFERENCE_INELIGIBLE = "preference_ineligible"
 
 
 @dataclass(frozen=True)
@@ -95,10 +96,15 @@ class SafetyArbiter:
             received_at_monotonic_s = _monotonic_time(received_at_monotonic_s, "received_at_monotonic_s")
         slow = _assess_slow(plan, request, result, now_monotonic_s, now_sim_s, received_at_monotonic_s)
         vetoed = slow.applied_result.vetoed_candidate_ids if slow.used else ()
+        preferred = slow.applied_result.preferred_candidate_id if slow.used else None
         selection = select_trajectory(
             plan, motion, self.limits, self.braking, vetoed,
             fallback_model=self.fallback_model, fallback_observation=fallback_observation,
+            preferred_candidate_id=preferred,
         )
+        if preferred is not None and (selection.candidate_id!=preferred
+                or tuple(a.candidate_id for a in selection.assessments if a.vetoed)!=vetoed):
+            slow=_unknown(SlowDisposition.PREFERENCE_INELIGIBLE,request)
         return ArbitrationDecision(selection, slow, now_monotonic_s, now_sim_s)
 
 
