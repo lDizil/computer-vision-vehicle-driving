@@ -1,0 +1,144 @@
+"""Two measured scene hypotheses in Slow, followed by an object/time veto."""
+
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+
+import torch
+
+from hybrid_drive.contracts._validation import finite_real
+from hybrid_drive.contracts.motion import EgoMotion
+from hybrid_drive.contracts.planning import CandidateSet
+from hybrid_drive.contracts.sensors import CameraSnapshot
+from hybrid_drive.contracts.slow import SlowRequest
+from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS, _decision, CandidateEvidence, replay_plan
+from hybrid_drive.experiments.live_hybrid import OutOfPlanningEnvelope, _same_capture
+from hybrid_drive.fast.metric_bev import past_forward_speed
+from hybrid_drive.fast.scene_payload import FastScene
+from hybrid_drive.neural.paired_scene_risk import RiskRequest
+from hybrid_drive.neural.scene_bridge import _MAX_ACTORS
+from hybrid_drive.neural.surround_features import route_surround_scene
+from hybrid_drive.safety.arbiter import SafetyArbiter
+from hybrid_drive.safety.timed_contact import measure_timed_contacts
+from hybrid_drive.safety.timed_veto import ground_timed_alternatives
+
+
+@dataclass(frozen=True)
+class ObjectTimeComparison:
+    plan: CandidateSet
+    scene: FastScene
+    motion: EgoMotion
+    decisions: dict
+    slow_sources: dict
+
+
+class ObjectTimeHybrid:
+    """Run the same learned relative head with independent visual priors.
+
+    The two contexts borrow the same camera features, trajectory and road records.
+    Independent boxes change only the second hypothesis, not Fast's plan or weights.
+    Experiment clocks are virtual; this does not qualify a wall-clock deadline.
+    """
+
+    def __init__(self, encoder, fast, risk, language, observer):
+        self.encoder = encoder
+        self.fast = fast
+        self.risk = risk
+        self.language = language
+        self.observer = observer
+
+    @torch.no_grad()
+    def compare(self, previous: CameraSnapshot, current: CameraSnapshot,
+                independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]]) -> ObjectTimeComparison:
+        if previous.snapshot_id==current.snapshot_id:
+            raise ValueError('A capture cannot be its own predecessor')
+        velocity = past_forward_speed(current,previous)
+        if not -.1<=velocity<=60:
+            raise OutOfPlanningEnvelope('Forward speed is outside the frozen planning envelope')
+        before, now = independent_pair()
+        _same_capture(previous,before)
+        _same_capture(current,now)
+        actors, observer = self.observer.observe(before,now)
+        prior_features = self.encoder.encode(previous)
+
+        def slow(features, produced):
+            order = tuple(produced.paired_road.ordered)
+            plan = _ordered_plan(produced.scene,order)
+            witness = measure_timed_contacts(plan,actors)
+            initial = self._scores(features,produced.scene,order)
+            alternate, visible, alternative_sha, selected = None, frozenset(), None, ()
+            if witness.actor_ids:
+                selected = witness.actors_for_token_budget(_MAX_ACTORS)
+                lookup = {actor.object_id:actor for actor in actors}
+                hypothesis = replace(produced.scene,boxes=tuple(lookup[key] for key in selected))
+                tokens = self.risk.bridge(features,hypothesis)
+                if tokens.scene_sha256!=hypothesis.content_sha256 or tokens.snapshot_sha256!=current.content_sha256:
+                    raise ValueError('Independent actor tokens lost their scene binding')
+                visible = frozenset(r.actor_id for r in tokens.records if r.kind=='actor' and r.valid)
+                if visible:
+                    alternate = self._scores(features,hypothesis,order)
+                    alternative_sha = hypothesis.content_sha256
+            return plan,witness,initial,alternate,visible,alternative_sha,selected
+
+        _, output, timed = route_surround_scene(current,self.encoder,lambda f:self.fast(f,prior_features),slow)
+        plan, independent, original, alternate, visible, peer_scene_sha, selected = timed
+        geometry = {row.candidate_id:row for row in output.base.diagnostics}
+        evidence = {key:CandidateEvidence(value,geometry[key].first_overlap_s,geometry[key].min_axis_gap_m)
+                    for key,value in original.items()}
+        roads = frozenset((row.winner_id,row.right_id if row.left_id==row.winner_id else row.left_id)
+                          for row in output.paired_road.comparisons if row.winner_id is not None)
+        motion = EgoMotion(max(0.,velocity),0.,0.,0.)
+        decisions = compare_timed_paths(plan,motion,evidence,alternate,measure_timed_contacts(plan,output.scene.boxes),
+                                       independent,visible,roads)
+        sources = {'shared_scene_sha256':output.scene.content_sha256,'independent_scene_sha256':peer_scene_sha,
+                   'shared_margins':original,'independent_margins':alternate,'selected_peer_actors':selected,
+                   'visual_actor_ids':sorted(visible),'independent_observed_tracks':len(independent.actor_ids),
+                   'independent_snapshot_sha256':now.content_sha256,'independent_status':observer['status']}
+        return ObjectTimeComparison(plan,output.scene,motion,decisions,sources)
+
+    def _scores(self, features, scene, paths):
+        logits, = self.risk([RiskRequest(features,scene,paths)],self.language)
+        return dict(zip(paths,logits.detach().cpu().tolist(),strict=True))
+
+
+def _ordered_plan(scene: FastScene, order: tuple[str, ...]) -> CandidateSet:
+    candidates = {c.candidate_id:c for c in scene.plan.candidates}
+    if len(order)!=len(candidates) or set(order)!=candidates.keys():
+        raise ValueError('The risk head must see exactly the Fast candidates')
+    return replace(scene.plan,candidates=tuple(candidates[name] for name in order))
+
+
+def compare_timed_paths(plan, motion, shared_evidence, independent_margins, shared, independent, visual, road_edges):
+    original = replay_plan(plan,motion,shared_evidence)
+    ineligible = set(original['kinematic_rejections'])
+    eligible = tuple(c.candidate_id for c in plan.candidates if c.candidate_id not in ineligible)
+    shared_margins = {name:row.risk_margin for name,row in shared_evidence.items()}
+    order = _fused_order(eligible,shared_margins,independent_margins)
+    rank = {name:i for i,name in enumerate(order)}
+    relative = {name:replace(row,risk_margin=float(rank.get(name,len(rank)))) for name,row in shared_evidence.items()}
+    unguarded = replay_plan(plan,motion,relative)['arms']['slow_unchecked']
+
+    request = SlowRequest(f'{plan.plan_id}-timed',plan,0.,2.,plan.t_ref_s,'two-visual-contexts-timed-v1')
+    audit = ground_timed_alternatives(request,eligible,order,shared,independent,visual,road_edges)
+    applied = SafetyArbiter(_LIMITS,_BRAKING).decide(plan,motion,now_monotonic_s=1.,now_sim_s=plan.t_ref_s,
+                                           request=request,result=audit.result,received_at_monotonic_s=1.)
+    grounded = _decision(applied)
+    if audit.disposition=='no_supported_path':
+        grounded.update(status='no_supported_path',selected_id=None)
+    return {'arms':{'fast':original['arms']['fast'],'original_slow':original['arms']['slow_unchecked'],
+                    'dual_slow_unchecked':unguarded,'timed_hybrid':grounded},
+            'joint_order':order,'counterfactual':asdict(audit)}
+
+
+def _fused_order(eligible, first, second):
+    if second is not None and first.keys()!=second.keys():
+        raise ValueError('The two visual contexts must compare the same candidate IDs')
+    ranks = []
+    for margins in (first,) if second is None else (first,second):
+        values = sorted(eligible,key=margins.__getitem__)
+        rank,last = {},None
+        for i,candidate in enumerate(values):
+            value = finite_real(margins[candidate],'relative Slow margin')
+            rank[candidate] = rank[last] if last is not None and value==margins[last] else i
+            last = candidate
+        ranks.append(rank)
+    return tuple(sorted(eligible,key=lambda key:sum(source[key] for source in ranks)))

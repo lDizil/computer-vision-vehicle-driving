@@ -1,0 +1,107 @@
+"""Ground a change of the Fast preference in paired object/time evidence."""
+
+from dataclasses import dataclass
+
+from hybrid_drive.contracts.slow import RiskStatus, SlowRequest, SlowResult
+from hybrid_drive.safety.timed_contact import ContactContrast, TimedContacts
+
+
+@dataclass(frozen=True)
+class PairAudit:
+    skipped_candidate: str
+    shared: ContactContrast
+    independent: ContactContrast
+    road_conflict: bool
+
+
+@dataclass(frozen=True)
+class AlternativeAudit:
+    candidate_id: str
+    verdict: str
+    pairs: tuple[PairAudit, ...]
+
+
+@dataclass(frozen=True)
+class TimedVetoAudit:
+    fast_id: str | None
+    ranked_alternatives: tuple[AlternativeAudit, ...]
+    common_initial_risk: bool
+    unavoidable_future_times_s: tuple[float, ...]
+    disposition: str
+    result: SlowResult
+
+
+def ground_timed_alternatives(
+    request: SlowRequest, eligible: tuple[str, ...], slow_order: tuple[str, ...],
+    shared: TimedContacts, independent: TimedContacts, visual_actor_ids: frozenset[str],
+    road_edges: frozenset[tuple[str, str]],
+) -> TimedVetoAudit:
+    """Try ranked alternatives without removing an unverified earlier path.
+
+    Geometry is only a constant-velocity hypothesis at sampled time points.
+    A textual statement or a common current overlap cannot authorize an action.
+    """
+    plan = request.plan
+    plan_order = tuple(c.candidate_id for c in plan.candidates if c.candidate_id in eligible)
+    if eligible!=plan_order or len(slow_order)!=len(eligible) or set(slow_order)!=set(eligible):
+        raise ValueError('Slow must rank exactly the eligible paths of the current plan')
+    lead = eligible[0] if eligible else None
+    if not shared.matches(plan) or not independent.matches(plan) or not visual_actor_ids<=set(independent.actor_ids):
+        return _result(request,lead,'wrong_scene')
+    if not eligible:
+        return _result(request,None,'no_eligible_path')
+
+    initial = bool((shared.gaps[0,:,0]<=0.).any() or (independent.gaps[0,:,0]<=0.).any())
+    common = tuple(sorted(shared.common_future_contacts(eligible,frozenset(shared.actor_ids)) &
+                          independent.common_future_contacts(eligible,visual_actor_ids)))
+    if common:
+        return _result(request,lead,'no_supported_path',initial=initial,common=common)
+    if slow_order[0]==lead:
+        return _result(request,lead,'no_switch',initial=initial,status=RiskStatus.NO_VETO)
+
+    attempted = []
+    all_shared = frozenset(shared.actor_ids)
+    for alternative in slow_order:
+        if alternative==lead:
+            break
+        prefix = eligible[:eligible.index(alternative)]
+        pairs = tuple(PairAudit(name,shared.compare(name,alternative,all_shared),
+                               independent.compare(name,alternative,visual_actor_ids),(name,alternative) in road_edges)
+                      for name in prefix)
+        verdict = _verdict(pairs)
+        attempted.append(AlternativeAudit(alternative,verdict,pairs))
+        if verdict=='supported':
+            return _result(request,lead,'applied',tuple(attempted),initial, status=RiskStatus.VETO,mask=prefix)
+    return _result(request,lead,'no_grounded_switch',tuple(attempted),initial)
+
+
+def _verdict(pairs: tuple[PairAudit, ...]) -> str:
+    if any(p.road_conflict for p in pairs):
+        return 'fast_road_conflict'
+    if any(p.shared.introduced for p in pairs):
+        return 'fast_new_contact'
+    if any(p.shared.deepened_contact for p in pairs):
+        return 'fast_deeper_contact'
+    if any(p.independent.introduced for p in pairs):
+        return 'independent_new_contact'
+    if any(p.independent.deepened_contact for p in pairs):
+        return 'independent_deeper_contact'
+    if not all(p.independent.supports_switch for p in pairs):
+        return 'independent_support_missing'
+    return 'supported'
+
+
+def _result(request,lead,disposition,attempted=(),initial=False,*,common=(),status=RiskStatus.UNKNOWN,mask=()):
+    if status is RiskStatus.VETO:
+        applied = attempted[-1]
+        pair = applied.pairs[0]
+        witness = pair.independent.removed or pair.independent.increased_gap
+        text = (f'What if {applied.candidate_id!r} replaces {lead!r}? Independent track {witness.actor_id} '
+                f'at +{witness.t_s:g}s: sampled axis gap {witness.before_gap_m:.2f} → '
+                f'{witness.alternative_gap_m:.2f}m. This is a forecast, not verified clearance.')
+    else:
+        text = f'Counterfactual comparison: {disposition}.'
+    plan = request.plan
+    result = SlowResult(request.request_id, plan.snapshot_id, plan.plan_id, plan.candidates_hash,
+                        request.model_version,status,mask,text)
+    return TimedVetoAudit(lead,attempted,initial,common,disposition,result)

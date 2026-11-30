@@ -1,0 +1,134 @@
+"""Actor- and time-resolved sampled footprint evidence for a bound plan."""
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from hybrid_drive.contracts.planning import CandidateSet
+from hybrid_drive.fast.forecast_proposals import (
+    _EGO_FRONT_M, _EGO_REAR_M, _EGO_WIDTH_M, _TOUCH_TOL_M, _ordered_objects,
+)
+
+
+@dataclass(frozen=True)
+class ContactWitness:
+    actor_id: str
+    t_s: float
+    before_gap_m: float
+    alternative_gap_m: float
+
+
+@dataclass(frozen=True)
+class ContactContrast:
+    introduced: ContactWitness | None
+    removed: ContactWitness | None
+    increased_gap: ContactWitness | None
+    deepened_contact: ContactWitness | None
+    initial_overlap_actors: tuple[str, ...]
+
+    @property
+    def supports_switch(self) -> bool:
+        return self.removed is not None or self.increased_gap is not None
+
+
+@dataclass(frozen=True, eq=False)
+class TimedContacts:
+    snapshot_id: str
+    plan_sha256: str
+    candidate_ids: tuple[str, ...]
+    actor_ids: tuple[str, ...]
+    times_s: tuple[float, ...]
+    _samples: bytes = field(repr=False)
+
+    @property
+    def gaps(self) -> np.ndarray:
+        return np.frombuffer(self._samples, dtype='<f8').reshape(
+            len(self.candidate_ids), len(self.actor_ids), len(self.times_s),
+        )
+
+    def matches(self, plan: CandidateSet) -> bool:
+        return (self.snapshot_id, self.plan_sha256, self.candidate_ids, self.times_s) == (
+            plan.snapshot_id, plan.candidates_hash, tuple(c.candidate_id for c in plan.candidates),
+            tuple(np.r_[0.,plan.candidates[0].trajectory.times_s]),
+        )
+
+    def compare(self, before_id: str, alternative_id: str, visible: frozenset[str]) -> ContactContrast:
+        """Use the same actor at the same future instant in both trajectories.
+
+        Only vision-supported actors may justify a change. A predicted new
+        contact with any measured actor contradicts the change. The common
+        current footprint does not discriminate alternatives.
+        """
+        before, alternative = self.gaps[[self.candidate_ids.index(before_id), self.candidate_ids.index(alternative_id)]]
+        b, a = before[:,1:], alternative[:,1:]
+        visual = np.array([actor in visible for actor in self.actor_ids], dtype=bool)[:,None]
+        initial = tuple(actor for actor,gap in zip(self.actor_ids,before[:,0],strict=True) if gap<=0.)
+        return ContactContrast(
+            self._first((b>0.) & (a<=0.), b, a),
+            self._first((b<=0.) & (a>0.) & visual, b, a),
+            self._first((b>0.) & (b<=1.) & (a-b>=.5) & visual, b, a),
+            self._first((b<=0.) & (a<=0.) & (b-a>=.5), b, a),
+            initial,
+        )
+
+    def common_future_contacts(self, candidate_ids: tuple[str, ...], visible: frozenset[str]) -> frozenset[float]:
+        if not candidate_ids:
+            return frozenset()
+        selected = self.gaps[[self.candidate_ids.index(name) for name in candidate_ids],:,1:]
+        visual = np.array([name in visible for name in self.actor_ids],dtype=bool)[:,None]
+        common = ((selected<=0.).all(axis=0)&visual).any(axis=0)
+        return frozenset(t for t,contact in zip(self.times_s[1:],common,strict=True) if contact)
+
+    def actors_for_token_budget(self, budget: int) -> tuple[str, ...]:
+        if budget<1:
+            raise ValueError('The bridge must reserve space for at least one actor')
+        gaps = self.gaps[:,:,1:].min(axis=(0,2))
+        order = sorted(zip(gaps,self.actor_ids,strict=True),key=lambda item:(max(0.,item[0]),item[0],item[1]))
+        return tuple(name for _,name in order[:budget])
+
+    def _first(self, marked, before, alternative):
+        slots = np.argwhere(marked.T)
+        if not len(slots):
+            return None
+        step, actor = slots[0]
+        return ContactWitness(self.actor_ids[actor],self.times_s[step+1],float(before[actor,step]),float(alternative[actor,step]))
+
+
+def measure_timed_contacts(plan: CandidateSet, actors) -> TimedContacts:
+    """Box geometry at the actual candidate samples; not a continuous test."""
+    measured = _ordered_objects(actors)
+    if len(measured)>1024 or len(plan.candidates)>8 or plan.candidates[0].trajectory.num_poses>12:
+        raise ValueError('Unbounded timed footprint comparison')
+    times = np.r_[0.,plan.candidates[0].trajectory.times_s]
+    blocks = np.empty((len(plan.candidates),len(measured),len(times)),dtype='<f8')
+    if measured:
+        centers = np.array([actor.center_xyz[:2] for actor in measured])[:,None,:]
+        pos = centers + np.array([actor.velocity_xy for actor in measured])[:,None,:]*times[None,:,None]
+        facing = _rotation(np.array([actor.yaw for actor in measured]))
+        dimensions = np.array([[actor.size_wlh[1]/2,actor.size_wlh[0]/2] for actor in measured])
+        for i,candidate in enumerate(plan.candidates):
+            poses = np.vstack((np.zeros((1,3)),candidate.trajectory.poses))
+            blocks[i] = _separating_gap(pos,facing,dimensions,poses)
+        blocks[np.abs(blocks)<=_TOUCH_TOL_M] = 0.
+        if not np.isfinite(blocks).all():
+            raise ValueError('Timed footprint geometry must be finite')
+    return TimedContacts(plan.snapshot_id, plan.candidates_hash, tuple(c.candidate_id for c in plan.candidates),
+                          tuple(actor.object_id for actor in measured), tuple(float(t) for t in times), blocks.tobytes())
+
+
+def _rotation(yaw):
+    c,s = np.cos(yaw),np.sin(yaw)
+    return np.stack((np.stack((c,s),axis=-1),np.stack((-s,c),axis=-1)),axis=-2)
+
+
+def _separating_gap(positions, actor_axes, actor_extent, poses):
+    ego_axes = _rotation(poses[:,2])
+    ego_extent = np.array([(_EGO_FRONT_M+_EGO_REAR_M)/2,_EGO_WIDTH_M/2])
+    ego_center = poses[:,:2]+(_EGO_FRONT_M-_EGO_REAR_M)/2*ego_axes[:,0]
+    n,t = positions.shape[:2]
+    axes = np.concatenate((np.broadcast_to(ego_axes[None],(n,t,2,2)),
+                           np.broadcast_to(actor_axes[:,None],(n,t,2,2))),axis=2)
+    distance = np.abs(np.einsum('ntkd,ntd->ntk',axes,positions-ego_center[None]))
+    ego_support = np.abs(np.einsum('ntkd,tjd->ntkj',axes,ego_axes)) @ ego_extent
+    actor_support = np.einsum('ntkj,nj->ntk',np.abs(np.einsum('ntkd,njd->ntkj',axes,actor_axes)),actor_extent)
+    return (distance-ego_support-actor_support).max(axis=-1)
