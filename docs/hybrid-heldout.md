@@ -33,3 +33,5 @@ Slow полезен на части новых сцен, но **текущий �
 Контрольные SHA-256: решения `fcd40afcd132a29fcb4c8f0f3ee6f06a6a329b576508002b7bd37d6b4be7008c`, ведомость окон `d61a7378869f83525bbb01a09fca3ca0c7a3668cb43d8ba819eb3fa67df7ea55`, оценка `ec1012fe76e144342c0a8e6071b5b782695f828cb65724f1aad59f76f34a4c04`.
 
 Данные: [официальные материалы OpenScene Mini](https://github.com/OpenDriveLab/OpenScene/blob/main/docs/getting_started.md), исходные камеры Motional nuPlan. В Git не включаем веса, изображения и разметку.
+
+Продолжение: [контрфактическое разрешение разногласий и локальная обратная связь](hybrid-disagreement.md).
