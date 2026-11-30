@@ -24,9 +24,13 @@ _GRID_S = _STEP_US / 1e6
 
 
 @dataclass(frozen=True)
-class _Candidate:
+class _CandidateGeometry:
     key: str
     poses: np.ndarray
+
+
+@dataclass(frozen=True)
+class _Candidate(_CandidateGeometry):
     fast_overlap_s: float | None
     fast_gap_m: float | None
     margins: dict[str, float]
@@ -53,6 +57,29 @@ def measure_recording(frames, selection_rows, predictions) -> list[dict]:
         row.update(candidate_count=len(candidates), candidate_pairs=comb(len(candidates), 2))
         rows.append(_measure_window(row, frames[index:index + _STEPS + 1], candidates))
     return rows
+
+
+def measure_recorded_geometry(frames, selection, prediction) -> dict:
+    """Score the actual sealed trajectories, without requiring model scores.
+
+    selection binds the exact metadata anchor. prediction carries only
+    provenance, status and candidate_id/dt_s/poses for each immutable option.
+    """
+    row, index = _bind(frames, selection, prediction)
+    if prediction["status"] == "out_of_envelope":
+        if prediction.get("candidates") != []:
+            raise ValueError("Out-of-envelope predictions must not invent geometry")
+        return {**row, "window_status": "out_of_envelope", "candidate_count": 0, "candidate_pairs": 0}
+    if prediction["status"] != "ok":
+        raise ValueError("Unknown prediction status for geometry scoring")
+    values = prediction["candidates"]
+    if not isinstance(values, list) or not 1 <= len(values) <= 8:
+        raise ValueError("Expected between one and eight geometry candidates")
+    candidates = tuple(_parse_candidate_geometry(value) for value in values)
+    if len({candidate.key for candidate in candidates}) != len(candidates):
+        raise ValueError("Duplicate geometry candidate ID")
+    row.update(candidate_count=len(candidates), candidate_pairs=comb(len(candidates), 2))
+    return _measure_sampled_contacts(row, frames[index:index + _STEPS + 1], candidates)
 
 
 def _bind(frames, selection, prediction) -> tuple[dict, int]:
@@ -84,12 +111,7 @@ def _parse_candidates(values) -> tuple[_Candidate, ...]:
         raise ValueError("Expected between one and eight transfer candidates")
     result = []
     for item in values:
-        key = identifier(item["candidate_id"], "candidate_id")
-        if finite_real(item["dt_s"], "dt_s") != _GRID_S:
-            raise ValueError("Transfer trajectories must use the 0.5 s annotation grid")
-        poses = matrix(item["poses"], (_STEPS, 3), "transfer candidate poses")
-        if np.abs(poses[:, :2]).max() > 1_000:
-            raise ValueError("Transfer candidate pose exceeds the local scoring extent")
+        geometry = _parse_candidate_geometry(item)
         overlap, gap = item["fast_overlap_s"], item["fast_axis_gap_m"]
         if overlap is not None:
             overlap = finite_real(overlap, "fast_overlap_s")
@@ -98,13 +120,30 @@ def _parse_candidates(values) -> tuple[_Candidate, ...]:
         if gap is not None:
             gap = finite_real(gap, "fast_axis_gap_m")
         margins = {name: finite_real(item["margins"][name], name) for name in SCORE_ARMS}
-        result.append(_Candidate(key, poses, overlap, gap, margins))
+        result.append(_Candidate(geometry.key, geometry.poses, overlap, gap, margins))
     if len({candidate.key for candidate in result}) != len(result):
         raise ValueError("Duplicate transfer candidate ID")
     return tuple(result)
 
 
+def _parse_candidate_geometry(item):
+    key = identifier(item["candidate_id"], "candidate_id")
+    if finite_real(item["dt_s"], "dt_s") != _GRID_S:
+        raise ValueError("Transfer trajectories must use the 0.5 s annotation grid")
+    poses = matrix(item["poses"], (_STEPS, 3), "transfer candidate poses")
+    if np.abs(poses[:, :2]).max() > 1_000:
+        raise ValueError("Transfer candidate pose exceeds the local scoring extent")
+    return _CandidateGeometry(key, poses)
+
+
 def _measure_window(row, window, candidates):
+    result = _measure_sampled_contacts(row, window, candidates)
+    if result["window_status"] == "complete":
+        result["pairs"] = [_compare(a, b) for a, b in combinations(zip(candidates, result["candidates"], strict=True), 2)]
+    return result
+
+
+def _measure_sampled_contacts(row, window, candidates):
     failure, lags = _timing(window)
     row["future_lag_us"] = lags
     if failure:
@@ -130,7 +169,6 @@ def _measure_window(row, window, candidates):
         "vehicle_contact_steps_s": _contact_samples(candidate.poses, vehicles[1:]),
         "vulnerable_contact_steps_s": _contact_samples(candidate.poses, vulnerable[1:]),
     } for candidate in candidates]
-    row["pairs"] = [_compare(a, b) for a, b in combinations(zip(candidates, contacts, strict=True), 2)]
     return {**row, "window_status": "complete", "candidates": contacts}
 
 

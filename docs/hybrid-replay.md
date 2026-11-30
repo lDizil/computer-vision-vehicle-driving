@@ -41,3 +41,5 @@ PYTHONPATH=src python -m scripts.run_hybrid_replay score \
 ```
 
 SHA-256 решений: `84d8def8175b4aacd2ddf24a48d7713a712f2f36675d5b6b3ceb20edd4c29958`. SHA-256 отчёта: `5dc823a860aa6d9e3614c7c9ee4ee79b8655d0c19d4f7e1e30dc006b6adcd3c8`.
+
+[Протокол заморозки и проверки на новых записях](hybrid-heldout.md).
