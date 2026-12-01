@@ -19,6 +19,18 @@ from hybrid_drive.safety.arbiter import ArbitrationDecision,SafetyArbiter
 
 
 @dataclass(frozen=True)
+class ForecastDelivery:
+    source_t_s: float
+    source_plan_sha256: str
+    review_t_s: float
+    result: str
+    capture_to_completion_wall_s: float
+    capture_to_review_wall_s: float
+    risk_start_s: float | None = None
+    risk_end_s: float | None = None
+
+
+@dataclass(frozen=True)
 class ForwardFrameDecision:
     plan: CandidateSet | None
     arbitration: ArbitrationDecision | None
@@ -26,6 +38,8 @@ class ForwardFrameDecision:
     last_worker_status: str
     worker_busy: bool
     fast_arbitration: ArbitrationDecision | None = None
+    no_path_until_monotonic_s: float | None = None
+    delivery: ForecastDelivery | None = None
 
 
 @dataclass(frozen=True)
@@ -47,23 +61,29 @@ class LiveForwardSession:
 
     def __init__(self,model: ObjectTimeHybrid,*,epoch_id: str,max_wall_age_s: float=6.,
                  clock: Callable[[],float]=monotonic,enable_camera_reobservation: bool=False,
-                 minimum_lead_s: float=.5,use_conflict_zone: bool=False,shadow_mode: str | None=None):
+                 minimum_lead_s: float=.5,use_conflict_zone: bool=False,shadow_mode: str | None=None,
+                 surface_lab_delivery_lag_s: float=0.):
         age=finite_real(max_wall_age_s,'maximum forecast age')
         lead=finite_real(minimum_lead_s,'minimum useful lead')
+        lag=finite_real(surface_lab_delivery_lag_s,'laboratory advice delivery lag')
         if age<=0. or lead<=0.:
             raise ValueError('Forecast age and minimum lead must be positive')
+        if not 0.<=lag<=6. or (lag and shadow_mode not in ('surface','surface-viable')):
+            raise ValueError('A capture-domain delay is only supported by the surface laboratory')
         if (any(type(flag) is not bool for flag in (enable_camera_reobservation,use_conflict_zone))
-                or shadow_mode not in (None,'box','surface')
+                or shadow_mode not in (None,'box','surface','surface-viable')
                 or (shadow_mode is not None and (use_conflict_zone or enable_camera_reobservation))):
             raise ValueError('Select one explicitly enabled forecast confirmation strategy')
         self._model=model
         self._epoch=identifier(epoch_id,'capture epoch')
         self._estimator=(ForwardRiskEstimator(model) if shadow_mode is None else
-                         OcclusionRiskEstimator(model,measured_surface=shadow_mode=='surface'))
+                         OcclusionRiskEstimator(model,measured_surface=shadow_mode in ('surface','surface-viable')))
         self._age=age
         self._lead=lead
+        self._delivery_lag=lag
         self._use_conflict_zone=use_conflict_zone
         self._use_occlusion=shadow_mode is not None
+        self._require_viable_stop=shadow_mode=='surface-viable'
         self._clock=clock
         self._arbiter=SafetyArbiter(_LIMITS,_BRAKING)
         self._worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='mv-forward')
@@ -99,15 +119,17 @@ class LiveForwardSession:
             self._revoke_advice()
             raise ValueError('Fast provided a plan for another frame')
         self._remember(current)
-        self._take_finished()
+        delivery=self._take_finished(ready.plan.t_ref_s)
         now=self._clock()
         check=None
         if self._publication is not None:
             check=review_forecast(ready,self._publication,epoch_id=self._epoch,clock=self._clock,max_wall_age_s=self._age,
                                   minimum_lead_s=self._lead,camera_history=self._observations(current),
                                   use_conflict_zone=self._use_conflict_zone,
-                                  occlusion_capture=current_high if self._use_occlusion else None)
-            if check.disposition in ('expired_wall_age','risk_window_too_late','invalid_forecast_clock','expired_during_arbitration'):
+                                  occlusion_capture=current_high if self._use_occlusion else None,
+                                  require_viable_stop=self._require_viable_stop)
+            if check.disposition in ('expired_wall_age','risk_window_too_late','invalid_forecast_clock',
+                                     'expired_during_arbitration','shadow_boundary_no_longer_ahead'):
                 self._publication=None
         # Keep the identical current Fast decision for the transport to fall
         # back to if the locally approved advisory expires during translation.
@@ -118,7 +140,9 @@ class LiveForwardSession:
             self._remember(current,force=True)
             work=self._worker.submit(self._inspect,ready,previous_high,current_high)
             self._flight=_Flight(work,ready,ingress,current_high.content_sha256)
-        return ForwardFrameDecision(ready.plan,result,check,self._status,self._flight is not None,fast)
+        no_path=check.no_path_until_monotonic_s if check is not None else None
+        return ForwardFrameDecision(ready.plan,result if no_path is None else None,check,
+                                    self._status,self._flight is not None,fast,no_path,delivery)
 
     def discard(self):
         """Revoke advice from before a known missing or invalid observation."""
@@ -161,14 +185,14 @@ class LiveForwardSession:
         computed=self._estimator.inspect(source,previous,current)
         return computed,self._clock()
 
-    def _take_finished(self):
+    def _take_finished(self,review_t_s):
         flight=self._flight
         if flight is None or not flight.work.done():
-            return
+            return None
         self._flight=None
         if flight.revoked:
             self._status='revoked_capture'
-            return
+            return None
         try:
             result,received=flight.work.result()
             if not isinstance(result,ForecastComputation):
@@ -177,17 +201,30 @@ class LiveForwardSession:
             received=finite_real(received,'forecast receipt')
             if not flight.submitted_at<=received<=flight.submitted_at+self._age:
                 self._status='worker_expired'
-                return
+                return None
+            now=finite_real(self._clock(),'forecast delivery time')
+            if now<received or now-flight.submitted_at>=self._age:
+                self._status='worker_expired'
+                return None
+            ready=flight.source
+            delivery=ForecastDelivery(ready.plan.t_ref_s,ready.plan.candidates_hash,review_t_s,result.disposition,
+                received-flight.submitted_at,now-flight.submitted_at,
+                event.risk_start_s if event else None,event.risk_end_s if event else None)
             self._status=result.disposition
             if event is None:
-                return
-            ready=flight.source
+                return delivery  # No Slow recommendation to delay in the negative-control case.
             if ((event.source_plan_sha256,event.source_capture_sha256,event.source_t_s,event.rig_id,
                  event.independent_capture_sha256)!=
                     (ready.plan.candidates_hash,ready.current.content_sha256,ready.plan.t_ref_s,ready.current.rig_id,
                      flight.independent_capture_sha256)):
                 self._status='wrong_forecast_anchor'
-                return
+                return None
+            if review_t_s<event.source_t_s+self._delivery_lag:
+                self._flight=flight
+                self._status='awaiting_capture_delivery'
+                return None
             self._publication=PublishedForecast(event,self._epoch,flight.submitted_at,received)
+            return delivery
         except Exception:
             self._status='worker_error'
+            return None

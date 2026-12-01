@@ -145,6 +145,7 @@ class AdviceReview:
     camera: CameraReobservation | None = None
     metric: DepthAssociation | None = None
     shadow: ShadowChoice | None = None
+    no_path_until_monotonic_s: float | None = None
 
 
 def world_track(actor: ForecastObject,snapshot) -> WorldTrack:
@@ -160,11 +161,13 @@ def review_forecast(
     ready: PreparedObjectTime, publication: PublishedForecast, *, epoch_id: str,
     clock: Callable[[], float] = monotonic, max_wall_age_s: float = 6., minimum_lead_s: float = .5,
     camera_history: tuple = (), metric_lease: MetricFrameLease | None = None,
-    use_conflict_zone: bool = False, occlusion_capture=None,
+    use_conflict_zone: bool = False, occlusion_capture=None, require_viable_stop: bool = False,
 ) -> AdviceReview:
     """Recheck the hazard and nominate only a newly justified candidate."""
     if (type(use_conflict_zone) is not bool or (use_conflict_zone and metric_lease is not None)
-            or (occlusion_capture is not None and (use_conflict_zone or metric_lease is not None))):
+            or (occlusion_capture is not None and (use_conflict_zone or metric_lease is not None))
+            or type(require_viable_stop) is not bool or (
+                require_viable_stop and (occlusion_capture is None or not isinstance(publication.event,SurfaceOcclusionForecast)))):
         raise ValueError('Select one explicit forecast confirmation strategy')
     now=finite_real(clock(),'current monotonic time')
     epoch=identifier(epoch_id,'capture epoch')
@@ -201,7 +204,7 @@ def review_forecast(
         return AdviceReview('risk_window_too_late',fast,lead)
     first=fast.selection.candidate_id
     valid=tuple(a.candidate_id for a in fast.selection.assessments if a.report.within_limits)
-    if first is None or len(valid)<2:
+    if first is None or (len(valid)<2 and not require_viable_stop):
         return AdviceReview('no_current_alternative',fast,lead)
     def nominate(preference, observed, version, rationale, lease=None):
         checked_at=finite_real(clock(),'verified monotonic time')
@@ -243,14 +246,24 @@ def review_forecast(
         line,status=_forecast_shadow_line(event,ready.current,occlusion_capture)
         if line is None:
             return AdviceReview(status,fast,lead)
-        check=review_shadow_choice(ready,line,first,valid,held_only=isinstance(event,SurfaceOcclusionForecast))
+        check=review_shadow_choice(ready,line,first,valid,held_only=isinstance(event,SurfaceOcclusionForecast),
+                                   ramped_stop=require_viable_stop)
 
         def observed_shadow(disposition,action=fast):
             return AdviceReview(disposition,action,lead,event.track.source_id,shadow=check)
 
         if check.preference is None:
+            if require_viable_stop and check.baseline_margin_m is not None and check.baseline_margin_m<0.:
+                checked=finite_real(clock(),'verified no-path monotonic time')
+                if checked<now:
+                    return observed_shadow('invalid_forecast_clock')
+                if checked-sent>=max_age:
+                    return observed_shadow('expired_wall_age')
+                return AdviceReview('shadow_no_viable_path',fast,lead,event.track.source_id,shadow=check,
+                                    no_path_until_monotonic_s=min(checked+.05,sent+max_age))
             return observed_shadow(check.disposition)
-        version=SURFACE_MODEL_VERSION if isinstance(event,SurfaceOcclusionForecast) else OCCLUSION_MODEL_VERSION
+        version=('forward-surface-viability-lab-v1' if require_viable_stop else
+                 (SURFACE_MODEL_VERSION if isinstance(event,SurfaceOcclusionForecast) else OCCLUSION_MODEL_VERSION))
         return nominate(check.preference,observed_shadow,version,
                         'Current stereo geometry confirms a side shadow and a smaller admissible approach step.')
 

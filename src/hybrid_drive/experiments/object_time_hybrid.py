@@ -51,6 +51,13 @@ class PreparedObjectTime:
     motion: EgoMotion
 
 
+@dataclass(frozen=True, eq=False)
+class _AdjacentFeatures:
+    encoder: object
+    encoded: SurroundFeatures
+    version: int
+
+
 @dataclass(frozen=True)
 class _ScoredObservation:
     shared_evidence: dict[str, CandidateEvidence]
@@ -81,12 +88,23 @@ class ObjectTimeHybrid:
     and ``inspect`` independently and submit a fresh real-clock request.
     """
 
-    def __init__(self, encoder, fast, risk, language, observer):
+    def __init__(self, encoder, fast, risk, language, observer, *, reuse_adjacent_features: bool = False):
+        if type(reuse_adjacent_features) is not bool:
+            raise ValueError('Adjacent reuse requires an explicit frozen streaming profile')
         self.encoder = encoder
         self.fast = fast
         self.risk = risk
         self.language = language
         self.observer = observer
+        self._reuse_adjacent = reuse_adjacent_features
+        self._adjacent: _AdjacentFeatures | None = None
+
+    def prime_sensor_history(self, snapshot: CameraSnapshot) -> None:
+        """Use a real history-only capture to warm the opt-in frozen streaming encoder."""
+        if self._reuse_adjacent:
+            self._adjacent = None
+            features = self.encoder.encode(snapshot)
+            self._retain_features(self.encoder,features)
 
     @torch.no_grad()
     def prepare_fast(self, previous: CameraSnapshot, current: CameraSnapshot) -> PreparedObjectTime:
@@ -96,11 +114,25 @@ class ObjectTimeHybrid:
         motion = observed_planning_motion(current,previous)
         if not -.1<=motion.vx_mps<=60:
             raise OutOfPlanningEnvelope('Forward speed is outside the frozen planning envelope')
-        prior_features = self.encoder.encode(previous)
-        features, output, _ = route_surround_scene(current,self.encoder,lambda f:self.fast(f,prior_features),lambda *_:None)
+        encoder, old = self.encoder, self._adjacent
+        self._adjacent = None
+        if (old is not None and old.encoder is encoder and old.encoded.snapshot is previous
+                and old.encoded.feature_maps._version == old.version):
+            prior_features = old.encoded
+        else:
+            prior_features = encoder.encode(previous)
+        prior_version = prior_features.feature_maps._version
+        features, output, _ = route_surround_scene(current,encoder,lambda f:self.fast(f,prior_features),lambda *_:None)
+        if prior_features.feature_maps._version != prior_version:
+            raise ValueError('Fast modified the previous surround features in place')
         plan = _ordered_plan(output.scene,tuple(output.paired_road.ordered))
+        self._retain_features(encoder,features)
         return PreparedObjectTime(previous,current,features,features.feature_maps._version,output,plan,
                                   replace(motion,vx_mps=max(0.,motion.vx_mps)))
+
+    def _retain_features(self, encoder, features):
+        if self._reuse_adjacent:
+            self._adjacent = _AdjacentFeatures(encoder,features,features.feature_maps._version)
 
     def compare(self, previous: CameraSnapshot, current: CameraSnapshot,
                 independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]], *,

@@ -17,8 +17,9 @@ from hybrid_drive.experiments.forward_advisory import (
     OCCLUSION_MODEL_VERSION, PublishedForecast, SurfaceOcclusionForecast, review_forecast,
 )
 from hybrid_drive.experiments.hybrid_replay import _LIMITS
+from hybrid_drive.experiments.live_forward_session import LiveForwardSession
 from hybrid_drive.experiments.object_time_hybrid import ObjectTimeHybrid, PreparedObjectTime
-from hybrid_drive.experiments.occlusion_action import first_step_stop_distance, held_step_clear
+from hybrid_drive.experiments.occlusion_action import first_step_stop_distance, held_envelope_with_ramped_stop, held_step_clear
 from hybrid_drive.experiments.occlusion_geometry import inspect_shadow
 from hybrid_drive.experiments.occlusion_risk import OcclusionRiskEstimator
 from hybrid_drive.experiments.stereo_screen import _fit_screens
@@ -156,6 +157,72 @@ def test_actual_braking_travel_is_not_negative_after_stopping():
     # displacement does not imply a zero physical step.
     stopping=Candidate("stop",Trajectory(((0.,0.,0.),(0.,0.,0.)), .5))
     assert first_step_stop_distance(stopping,motion)==pytest.approx(.125)
+
+
+def test_braking_reserve_includes_the_time_needed_to_build_up_deceleration(observed):
+    _,_,ready,_=observed
+    coast,ease,brake=ready.plan.candidates
+    assert first_step_stop_distance(coast,ready.motion,reserve_next_capture=True)==pytest.approx(7.5+25./6.)
+    # Even just the first .5 s of fallback is equivalent to -1, not -3 m/s².
+    # Thereafter pretending -3 becomes immediately available still underestimates reach.
+    optimistic=7.5+2.375+4.5**2/6.
+    assert held_envelope_with_ramped_stop(coast,ready.motion)>optimistic
+    assert (held_envelope_with_ramped_stop(brake,ready.motion)<held_envelope_with_ramped_stop(ease,ready.motion)
+            <held_envelope_with_ramped_stop(coast,ready.motion))
+
+
+def test_only_a_fresh_confirmed_surface_can_withhold_the_fast_path(causal_laboratory_frames, observed, monkeypatch):
+    _,pairs=causal_laboratory_frames
+    source=pairs[2]
+    model=ScriptedInputs()
+    event=OcclusionRiskEstimator(model,measured_surface=True).inspect(
+        model.prepare_fast(source.previous.low,source.current.low),source.previous.high,source.current.high).event
+    _,target,ready,_=observed
+    publication=PublishedForecast(event,SESSION,0.,1.5)
+    monkeypatch.setattr('hybrid_drive.experiments.forward_advisory._forecast_shadow_line',
+                        lambda *_: (.5,'confirmed'))  # Even the strongest available step cannot reach a safe stop.
+    options=dict(epoch_id=SESSION,occlusion_capture=target.current.high)
+    decision=review_forecast(ready,publication,clock=lambda:2.5,require_viable_stop=True,**options)
+    assert decision.disposition=='shadow_no_viable_path'
+    assert decision.no_path_until_monotonic_s==pytest.approx(2.55)
+    assert decision.shadow.baseline_margin_m<0. and decision.shadow.preference is None
+    assert review_forecast(ready,publication,clock=lambda:2.5,**options).no_path_until_monotonic_s is None
+    expired=review_forecast(ready,publication,clock=lambda:6.,require_viable_stop=True,**options)
+    assert expired.disposition=='expired_wall_age' and expired.no_path_until_monotonic_s is None
+    monkeypatch.setattr('hybrid_drive.experiments.forward_advisory._forecast_shadow_line',
+                        lambda *_: (None,'fresh_surface_missing_or_ambiguous'))
+    missing=review_forecast(ready,publication,clock=lambda:2.5,require_viable_stop=True,**options)
+    assert missing.disposition=='fresh_surface_missing_or_ambiguous' and missing.no_path_until_monotonic_s is None
+
+
+def test_fast_runs_on_fresh_plans_while_an_issued_surface_response_is_withheld(causal_laboratory_frames):
+    _,pairs=causal_laboratory_frames
+    source,middle,target=pairs[2],pairs[3],pairs[-1]
+    now=[0.]
+    session=LiveForwardSession(ScriptedInputs(),epoch_id=SESSION,shadow_mode='surface-viable',
+                               surface_lab_delivery_lag_s=1.5,clock=lambda:now[0])
+
+    def frame(pair):
+        return session.advance(pair.previous.low,pair.current.low,pair.previous.high,pair.current.high,epoch_id=SESSION)
+
+    try:
+        first=frame(source)
+        session._flight.work.result(timeout=5.)  # Ensure actual inference finished before moving either test clock.
+        now[0]=1.7  # Wall time alone must not release it before the desired observation age.
+        pending=frame(middle)
+        assert pending.last_worker_status=='awaiting_capture_delivery' and pending.delivery is None
+        assert pending.plan.candidates_hash!=first.plan.candidates_hash
+        assert not pending.arbitration.slow.used
+        now[0]=1.8
+        applied=frame(target)
+        assert applied.advisory is not None
+        assert applied.delivery.result=='issued'
+        assert applied.delivery.review_t_s-applied.delivery.source_t_s==1.5
+        assert applied.delivery.source_plan_sha256==first.plan.candidates_hash!=applied.plan.candidates_hash
+        assert applied.delivery.capture_to_completion_wall_s==0.
+        assert applied.delivery.capture_to_review_wall_s==1.8
+    finally:
+        session.close()
 
 
 def test_shadow_mode_cannot_be_mistaken_for_a_normal_car_config():

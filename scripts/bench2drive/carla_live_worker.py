@@ -20,7 +20,8 @@ _FACTORY_REFERENCE = _IDENTIFIER + r'(?:\.' + _IDENTIFIER + r')*:' + _IDENTIFIER
 _MAX_LOCAL_FRAME_S = 30.
 _MAX_PAUSED_WAIT_S = 8.
 _POLL_S = .002
-_SHADOW_MODES = {'forward-shadow-lab':'box', 'forward-surface-lab':'surface'}
+_SHADOW_MODES = {'forward-shadow-lab':'box', 'forward-surface-lab':'surface',
+                 'forward-surface-viability-lab':'surface-viable'}
 _FORWARD_MODES = ('forward', 'forward-zone', *_SHADOW_MODES)
 SLOW_MODES = ('fast', 'timed', *_FORWARD_MODES)
 _FORWARD_MAX_BUDGET = 1.
@@ -59,7 +60,7 @@ class BenchFrameWorker:
     def __init__(self, backend, *, session, rear_axle_in_actor_ue_m, pinhole_verified,
                  limits, reply_budget_s, slow_budget_s, same_frame_wait_s=0.,
                  paused_simulator=False, steering_profile=None, slow_mode='timed',
-                 camera_profile='stock', stereo_restart=False):
+                 camera_profile='stock', stereo_restart=False, surface_lab_delivery_lag_s=0.):
         from carla_adapter import SensorHistory
         from carla_steering import SimulatorSteeringProfile
         from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
@@ -86,6 +87,9 @@ class BenchFrameWorker:
             raise ValueError('Stereo restart requires a verified synchronous current-frame diagnostic')
         if slow_mode not in SLOW_MODES or (slow_mode!='timed' and (self._wait or paused_simulator)):
             raise ValueError('Only the timed mode may use same-frame waits')
+        lag = _seconds(surface_lab_delivery_lag_s,'laboratory advice delivery lag',_FORWARD_MAX_AGE)
+        if lag and _SHADOW_MODES.get(slow_mode) not in ('surface','surface-viable'):
+            raise ValueError('A capture-domain delay is only supported by the surface laboratory')
         if slow_mode in _FORWARD_MODES and (self._reply_budget>_FORWARD_MAX_BUDGET or self._slow_budget>_FORWARD_MAX_AGE):
             raise ValueError('Forward mode needs a bounded frame deadline (up to 1s) and forecast age (up to 6s)')
         if slow_mode in _SHADOW_MODES and (camera_profile not in ('near_stereo',*OVERLAP_LAB_PROFILES) or steering_profile is not None):
@@ -108,7 +112,8 @@ class BenchFrameWorker:
                                                minimum_lead_s=_REACTION_LEAD+self._reply_budget,
                                                enable_camera_reobservation=slow_mode=='forward',
                                                use_conflict_zone=slow_mode=='forward-zone',
-                                               shadow_mode=_SHADOW_MODES.get(slow_mode))
+                                               shadow_mode=_SHADOW_MODES.get(slow_mode),
+                                               surface_lab_delivery_lag_s=lag)
         else:
             self._session = None
         self._closed = False
@@ -155,6 +160,8 @@ class BenchFrameWorker:
                 elif self._mode in _FORWARD_MODES:
                     self._session.discard()
                 summary['worker_status']='missing_history' if previous is None else 'frame_budget_exhausted'
+                if previous is None and monotonic()<deadline:
+                    self._backend.prime_sensor_history(current.low)
                 return stop('no_decision')
             selected,fast = self._choose(previous,current,sim_s,deadline,summary)
             if selected is None:
@@ -248,11 +255,16 @@ class BenchFrameWorker:
             summary['worker_status']=step.last_worker_status
             summary['forward_disposition']=step.advisory.disposition if step.advisory else None
             summary['worker_busy']=step.worker_busy
+            if step.delivery is not None:
+                summary['forecast_delivery']=asdict(step.delivery)
             if self._mode=='forward-zone' and step.advisory and step.advisory.camera:
                 summary['zone_camera_status']=step.advisory.camera.status
             if self._mode in _SHADOW_MODES and step.advisory and step.advisory.shadow:
                 summary['shadow']=asdict(step.advisory.shadow)
-            return (LiveFrameDecision(step.plan,step.arbitration,step.last_worker_status),
+            no_path=step.no_path_until_monotonic_s
+            return (LiveFrameDecision(step.plan,step.arbitration,step.last_worker_status,
+                                      'no_supported_path' if no_path is not None else None,
+                                      certificate_deadline_monotonic_s=no_path),
                     LiveFrameDecision(step.plan,step.fast_arbitration,'fast_fallback'))
 
         fast=self._session.advance(*pair)
@@ -347,6 +359,8 @@ def main(argv=None):
     parser.add_argument('--same-frame-wait-s',type=float,default=0.)
     parser.add_argument('--paused-simulator',action='store_true')
     parser.add_argument('--slow-mode',choices=SLOW_MODES,default='timed')
+    parser.add_argument('--surface-lab-delivery-lag-s',type=float,default=0.,
+                        help='hold a successful surface forecast until at least this capture-domain age')
     parser.add_argument('--camera-profile',choices=LOCAL_CAMERA_PROFILES,default='stock')
     parser.add_argument('--stereo-restart',action='store_true')
     parser.add_argument('--trace-frames',action='store_true')
@@ -365,7 +379,8 @@ def main(argv=None):
                 limits=limits,reply_budget_s=args.reply_budget_s,slow_budget_s=args.slow_budget_s,
                 same_frame_wait_s=args.same_frame_wait_s,paused_simulator=args.paused_simulator,
                 steering_profile=steering,slow_mode=args.slow_mode,
-                camera_profile=args.camera_profile,stereo_restart=args.stereo_restart) as worker:
+                camera_profile=args.camera_profile,stereo_restart=args.stereo_restart,
+                surface_lab_delivery_lag_s=args.surface_lab_delivery_lag_s) as worker:
             serve(sys.stdin.buffer,sink,worker,trace_frames=args.trace_frames)
 
 

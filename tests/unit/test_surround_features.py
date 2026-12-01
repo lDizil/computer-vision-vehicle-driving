@@ -1,8 +1,13 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 
+from hybrid_drive.contracts.planning import Candidate, CandidateSet
 from hybrid_drive.contracts.sensors import CameraSnapshot, SURROUND_ORDER, SurroundView
+from hybrid_drive.contracts.trajectory import Pose2D, Trajectory
+from hybrid_drive.experiments.object_time_hybrid import ObjectTimeHybrid
 from hybrid_drive.geometry.camera import CameraCalibration
 from hybrid_drive.neural.surround_features import SharedSurroundEncoder, route_surround_scene
 
@@ -85,3 +90,45 @@ def test_encoder_output_alias_is_not_shared_with_backend_and_checks_all_views():
     invalid = SharedSurroundEncoder(lambda x: _toy_features(x)[:5], encoder_id="only-five")
     with pytest.raises(ValueError, match=r"\[6,1"):
         invalid.encode(_snapshot())
+
+
+def test_streaming_reuse_preserves_plan_and_never_uses_changed_tensor_as_history():
+    views=_snapshot().views
+    frames=tuple(CameraSnapshot(f'capture-{n}',n*500_000,np.eye(4),None,views,rig_id='same-rig') for n in range(4))
+    distinct_copy=CameraSnapshot('capture-1',500_000,np.eye(4),None,views,rig_id='same-rig')
+    assert distinct_copy.content_sha256==frames[1].content_sha256 and distinct_copy is not frames[1]
+
+    def fast(current,previous):
+        value=.5+float(previous.feature_maps[0,5,0,0,0])+float(current.feature_maps[0,1,0,0,0])
+        plan=CandidateSet('fixture-'+current.snapshot.snapshot_id,current.snapshot.snapshot_id,
+                          current.snapshot.ref_time_us/1e6,Pose2D(0.,0.,0.),
+                          (Candidate('coast',Trajectory(((value,0.,0.),(2.*value,0.,0.)),.5)),))
+        return SimpleNamespace(scene=SimpleNamespace(plan=plan),paired_road=SimpleNamespace(ordered=('coast',)))
+
+    def run(reuse, *, changed_history=False, copied_history=False, prime=False):
+        encodes=[]
+
+        def encode(pixels):
+            encodes.append(pixels.shape)
+            return _toy_features(pixels)
+
+        encoder=SharedSurroundEncoder(encode,encoder_id='streaming-fixture',resize_wh=(10,15))
+        model=ObjectTimeHybrid(encoder,fast,None,None,None,reuse_adjacent_features=reuse)
+        if prime:
+            model.prime_sensor_history(frames[0])
+            assert len(encodes)==int(reuse)
+        first=model.prepare_fast(frames[0],frames[1])
+        if prime:
+            assert len(encodes)==2
+        second=model.prepare_fast(distinct_copy if copied_history else frames[1],frames[2])
+        if changed_history:
+            second.features.feature_maps.zero_()
+        third=model.prepare_fast(frames[2],frames[3])
+        return len(encodes),tuple(plan.plan.candidates_hash for plan in (first,second,third))
+
+    count,pinned=run(False)
+    assert count==6
+    assert run(True)==(4,pinned)
+    assert run(True,prime=True)==(4,pinned)
+    assert run(True,changed_history=True)==(5,pinned)
+    assert run(True,copied_history=True)==(5,pinned)
