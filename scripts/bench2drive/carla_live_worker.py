@@ -19,7 +19,8 @@ _FACTORY_REFERENCE = _IDENTIFIER + r'(?:\.' + _IDENTIFIER + r')*:' + _IDENTIFIER
 _MAX_LOCAL_FRAME_S = 30.
 _MAX_PAUSED_WAIT_S = 8.
 _POLL_S = .002
-SLOW_MODES = ('fast', 'timed', 'forward')
+_FORWARD_MODES = ('forward', 'forward-zone')
+SLOW_MODES = ('fast', 'timed', *_FORWARD_MODES)
 _FORWARD_MAX_BUDGET = 1.
 _FORWARD_MAX_AGE = 6.
 _REACTION_LEAD = .5
@@ -83,7 +84,7 @@ class BenchFrameWorker:
             raise ValueError('Stereo restart requires a verified synchronous current-frame diagnostic')
         if slow_mode not in SLOW_MODES or (slow_mode!='timed' and (self._wait or paused_simulator)):
             raise ValueError('Only the timed mode may use same-frame waits')
-        if slow_mode=='forward' and (self._reply_budget>_FORWARD_MAX_BUDGET or self._slow_budget>_FORWARD_MAX_AGE):
+        if slow_mode in _FORWARD_MODES and (self._reply_budget>_FORWARD_MAX_BUDGET or self._slow_budget>_FORWARD_MAX_AGE):
             raise ValueError('Forward mode needs a bounded frame deadline (up to 1s) and forecast age (up to 6s)')
         self._limits, self._steering = limits, steering_profile
         self._mode, self._backend = slow_mode, _object_time(backend)
@@ -93,12 +94,13 @@ class BenchFrameWorker:
         if slow_mode=='timed':
             self._session = LiveObjectTimeSession(self._backend,slow_budget_s=self._slow_budget,clock=monotonic,
                                                    stereo_restart=stereo_restart)
-        elif slow_mode=='forward':
+        elif slow_mode in _FORWARD_MODES:
             # The parent promises no more than this total wall budget after
             # capture. Reserve all of it in addition to the useful lead.
             self._session = LiveForwardSession(self._backend,epoch_id=session,max_wall_age_s=self._slow_budget,
                                                minimum_lead_s=_REACTION_LEAD+self._reply_budget,
-                                               enable_camera_reobservation=True)
+                                               enable_camera_reobservation=slow_mode=='forward',
+                                               use_conflict_zone=slow_mode=='forward-zone')
         else:
             self._session = None
         self._closed = False
@@ -132,7 +134,7 @@ class BenchFrameWorker:
         try:
             pair = self._history.accept(packet)
         except ValueError:
-            if self._mode=='forward':
+            if self._mode in _FORWARD_MODES:
                 self._session.discard()
             return stop('stale_frame')  # SensorHistory did not admit this capture.
 
@@ -142,7 +144,7 @@ class BenchFrameWorker:
             if previous is None or monotonic()>=deadline:
                 if self._mode=='timed':
                     self._session.poll(now_sim_s=sim_s)
-                elif self._mode=='forward':
+                elif self._mode in _FORWARD_MODES:
                     self._session.discard()
                 summary['worker_status']='missing_history' if previous is None else 'frame_budget_exhausted'
                 return stop('no_decision')
@@ -169,8 +171,15 @@ class BenchFrameWorker:
                     return stop('no_decision')
             else:
                 reply=translate(selected)
-                chosen_id=selected.arbitration.selection.candidate_id if reply.status=='candidate' else None
                 used=selected.arbitration.slow
+                if self._mode=='forward-zone' and used.used and reply.status in ('controller_scope','inadmissible'):
+                    # The verified candidate can still be outside this controller's scope.
+                    # Never turn a hypothesis into an unrequested full-brake command.
+                    summary['retired_slow']='zone_nomination_untranslatable'
+                    selected=fast
+                    reply=translate(selected)
+                    used=selected.arbitration.slow
+                chosen_id=selected.arbitration.selection.candidate_id if reply.status=='candidate' else None
                 summary['slow_disposition']=used.disposition.value
                 if selected.resume_status=='restart_certified':
                     expires=selected.certificate_deadline_monotonic_s
@@ -226,11 +235,13 @@ class BenchFrameWorker:
                 answer=LiveFrameDecision(ready.plan,verdict,'fast_only')
             summary['worker_status']=answer.worker_status
             return answer,answer
-        if self._mode=='forward':
+        if self._mode in _FORWARD_MODES:
             step=self._session.advance(*pair,epoch_id=current.stamp.session)
             summary['worker_status']=step.last_worker_status
             summary['forward_disposition']=step.advisory.disposition if step.advisory else None
             summary['worker_busy']=step.worker_busy
+            if self._mode=='forward-zone' and step.advisory and step.advisory.camera:
+                summary['zone_camera_status']=step.advisory.camera.status
             return (LiveFrameDecision(step.plan,step.arbitration,step.last_worker_status),
                     LiveFrameDecision(step.plan,step.fast_arbitration,'fast_fallback'))
 

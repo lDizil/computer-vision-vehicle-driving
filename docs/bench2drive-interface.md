@@ -52,7 +52,7 @@ python -Bs scripts/bench2drive/verify_frame_supervisor.py
 
 `carla_live_worker.py` соединяет входной wire, `SensorHistory`, `LiveObjectTimeSession` и `translate_control`. Точка загрузки — доверенный локальный `--factory модуль:функция`, который возвращает `ObjectTimeHybrid`; сами кадры не указывают, что загружать. Нативные логи не попадают в бинарный stdout. У процесса есть локальный бюджет, но общий дедлайн обмена проверяет `FrameSupervisor` снаружи.
 
-Обычный режим не ждёт Slow. `--same-frame-wait-s` включается только вместе с `--paused-simulator`, когда вызывающая сторона сама остановила игровые часы. Это опция для исследования текущего кадра, не гарантия авторефлексии на 20 Гц. [Дальние предупреждения](hybrid-forward-advice.md) проверялись отдельно, не в этом worker.
+Обычный режим не ждёт Slow. `--same-frame-wait-s` включается только вместе с `--paused-simulator`, когда вызывающая сторона сама остановила игровые часы. Это опция для исследования текущего кадра, не гарантия авторефлексии на 20 Гц. Для экспериментов с дальними предупреждениями доступны [перепроверка трека](hybrid-forward-advice.md) и [перепроверка зоны](hybrid-forward-zone.md); оба режима не ждут Slow.
 
 ```sh
 PYTHONPATH=src:scripts/bench2drive python -m pytest -q -p no:cacheprovider scripts/bench2drive
@@ -76,7 +76,7 @@ PYTHONPATH=src:scripts/bench2drive python -m pytest -q -p no:cacheprovider scrip
 - `factory`: проверенная локальная `module:function`; для фабрики вне репозитория указываем абсолютный `factory_import_root`. Тестовая фабрика **не** загружает модель.
 - `rear_axle_in_actor_ue_m`, `planar_verified`, `pinhole_verified`, `steering_calibration`: только после подтверждения геометрии камер, навигации и контроллера на реальном профиле стенда. Не включать калибровочные флаги вместо измерений. Прототип продольных коэффициентов тоже надо проверить на Lincoln MKZ.
 - Опциональные `camera_profile` (`stock` или `near_stereo`) и `stereo_restart` описаны в [лабораторном допуске к возобновлению](hybrid-stereo-restart.md). По умолчанию профиль `stock`, допуск выключен. Для включения требуется текущий Slow с подтверждённым удержанием тика и отдельная проверка актуальной оптики.
-- `startup_budget_s`, `frame_budget_s`, `slow_budget_s`: реальные часы, не время симуляции. Если проверена синхронная блокировка игрового тика, для исследования строго текущего ответа можно явно указать `synchronous_wait_verified: true` и `same_frame_wait_s`. Это замедляет физическую симуляцию относительно стены и **не подтверждает** 10/20 Гц в реальном времени. Режимы fast, timed, forward и их ограничения описаны в [реактивном тесте транспорта](hybrid-reactive-wire.md).
+- `startup_budget_s`, `frame_budget_s`, `slow_budget_s`: реальные часы, не время симуляции. Если проверена синхронная блокировка игрового тика, для исследования строго текущего ответа можно явно указать `synchronous_wait_verified: true` и `same_frame_wait_s`. Это замедляет физическую симуляцию относительно стены и **не подтверждает** 10/20 Гц в реальном времени. Режимы `fast`, `timed`, `forward`, `forward-zone` и их ограничения описаны в [реактивном тесте транспорта](hybrid-reactive-wire.md).
 
 На подготовленном Linux GPU стенде (команда пока **не запускалась**, нужен минимум CARLA 0.9.15 с AdditionalMaps и доверенная фабрика с реальными весами):
 

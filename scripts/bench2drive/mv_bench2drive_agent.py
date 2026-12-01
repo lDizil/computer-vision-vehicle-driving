@@ -178,9 +178,9 @@ def _load_loop(config_path, session):
             or not 0. <= same_frame_wait <= min(8., frame, slow) or (same_frame_wait and not sync)):
         raise ValueError('Waiting for current Slow requires a verified synchronous tick and bounded wall time')
     mode = config.get('slow_mode', 'timed')
-    if mode not in ('fast','timed','forward') or (mode!='timed' and same_frame_wait):
+    if mode not in ('fast','timed','forward','forward-zone') or (mode!='timed' and same_frame_wait):
         raise ValueError('Only an explicit timed mode may use a same-frame wait')
-    if mode=='forward' and (frame>1. or slow>6.):
+    if mode in ('forward','forward-zone') and (frame>1. or slow>6.):
         raise ValueError('Forward mode needs a bounded frame deadline (up to 1s) and forecast age (up to 6s)')
     camera_profile=config.get('camera_profile','stock')
     restart=config.get('stereo_restart',False)

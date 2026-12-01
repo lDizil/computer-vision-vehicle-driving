@@ -175,11 +175,11 @@ class SensorControlTest(unittest.TestCase):
         ast.parse(script.read_text(),feature_version=(3,7))
 
     def test_agent_to_worker_default_fast_and_verified_current_slow(self):
-        for wait in (False, True):
-            with self.subTest(wait=wait):
-                self._run_agent(wait)
+        for wait, mode in ((False,'timed'),(True,'timed'),(False,'forward-zone')):
+            with self.subTest(wait=wait, mode=mode):
+                self._run_agent(wait, mode)
 
-    def _run_agent(self, wait):
+    def _run_agent(self, wait, mode):
         config = dict(project_root=str(_PROJECT), worker_python=sys.executable,
                       factory='carla_worker_fixture:visible_veto_fixture',
                       rear_axle_in_actor_ue_m=list(_AXLE), planar_verified=True, pinhole_verified=True,
@@ -187,6 +187,8 @@ class SensorControlTest(unittest.TestCase):
                       steering_calibration=None)
         if wait:
             config.update(same_frame_wait_s=.2, synchronous_wait_verified=True)
+        if mode=='forward-zone':
+            config.update(slow_mode=mode, frame_budget_s=1.)
         with TemporaryDirectory() as work:
             path = Path(work) / 'config.json'
             path.write_text(json.dumps(config), encoding='utf-8')

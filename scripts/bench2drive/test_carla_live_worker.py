@@ -221,7 +221,45 @@ def test_forward_mode_discards_outstanding_advice_on_missing_history():
         assert worker.last_frame_trace['forward_disposition'] is None
 
 
-def test_forward_mode_cannot_wait_or_consume_an_unbounded_parent_deadline():
+@pytest.mark.parametrize("mode", ("forward", "forward-zone"))
+def test_forward_mode_cannot_wait_or_consume_an_unbounded_parent_deadline(mode):
     for options in (dict(reply_budget_s=1.1),dict(slow_budget_s=6.1),dict(same_frame_wait_s=.2,paused_simulator=True)):
         with pytest.raises(ValueError):
-            open_worker(ScriptedHybrid(),slow_mode='forward',**options)
+            open_worker(ScriptedHybrid(),slow_mode=mode,**options)
+
+def test_zone_nomination_outside_controller_scope_uses_bound_fast(monkeypatch):
+    from dataclasses import replace
+
+    import numpy as np
+
+    from hybrid_drive.contracts.trajectory import Trajectory
+    from hybrid_drive.experiments import forward_advisory
+    from hybrid_drive.experiments.forward_zone import ZoneReview
+
+    model=_fixture_forecast_backend()
+    prepare=model.prepare_fast
+
+    def curved_alternative(previous,current):
+        prepared=prepare(previous,current)
+        first,alt=prepared.plan.candidates
+        poses=alt.trajectory.poses.copy()
+        poses[:,1]=.01*poses[:,0]**2
+        poses[:,2]=np.arctan(.02*poses[:,0])
+        plan=replace(prepared.plan,candidates=(first,replace(alt,trajectory=Trajectory(poses,.5))))
+        return replace(prepared,plan=plan)
+
+    # Isolate the controller boundary: give it an otherwise approved curved path.
+    model.prepare_fast=curved_alternative
+    monkeypatch.setattr(forward_advisory, 'review_contact_zone', lambda *_a,**_k:
+                        ZoneReview('zone_confirmed', 'witness', preference='brake'))
+    with open_worker(model,slow_mode='forward-zone',slow_budget_s=6.) as worker:
+        worker._session._estimator.inspect=model.produce
+        worker.handle(packet(0))
+        assert worker.handle(packet(10)).control==(0.,0.,0.)
+        worker._session._flight.work.result(timeout=2.)
+        latest=packet(20)
+        received=worker.handle(latest)
+        assert worker.last_frame_trace['retired_slow']=='zone_nomination_untranslatable'
+        assert (received.stamp,received.source_sha256,received.status,received.control)==(
+            latest.stamp,latest.sha256,'candidate',(0.,0.,0.))
+        assert received.lease is None

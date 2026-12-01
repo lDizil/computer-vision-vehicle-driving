@@ -13,6 +13,7 @@ from hybrid_drive.experiments.anchor_visibility import unresolved_anchor_boxes
 from hybrid_drive.experiments.camera_reobservation import (
     CameraReobservation, VisualSeed, localized_region, reobserve_actor,
 )
+from hybrid_drive.experiments.forward_zone import review_contact_zone
 from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
 from hybrid_drive.experiments.metric_region_support import DepthAssociation, MetricFrameLease, associate_metric_pair
 from hybrid_drive.experiments.object_time_hybrid import PreparedObjectTime
@@ -24,6 +25,7 @@ from hybrid_drive.safety.timed_contact import measure_timed_contacts
 
 
 FORWARD_MODEL_VERSION = 'forward-risk-revalidated-v1'
+ZONE_MODEL_VERSION = 'forward-risk-zone-v1'
 METRIC_MODEL_VERSION = 'forward-risk-depth-surface-v1'
 CONTACT_MARGIN_M = .05
 CLEARANCE_MARGIN_M = .25
@@ -119,8 +121,11 @@ def review_forecast(
     ready: PreparedObjectTime, publication: PublishedForecast, *, epoch_id: str,
     clock: Callable[[], float] = monotonic, max_wall_age_s: float = 6., minimum_lead_s: float = .5,
     camera_history: tuple = (), metric_lease: MetricFrameLease | None = None,
+    use_conflict_zone: bool = False,
 ) -> AdviceReview:
-    """Re-observe the same actor and nominate only a newly justified candidate."""
+    """Recheck the hazard and nominate only a newly justified candidate."""
+    if type(use_conflict_zone) is not bool or (use_conflict_zone and metric_lease is not None):
+        raise ValueError('Select one explicit forecast confirmation strategy')
     now=finite_real(clock(),'current monotonic time')
     epoch=identifier(epoch_id,'capture epoch')
     max_age=finite_real(max_wall_age_s,'maximum wall age')
@@ -155,6 +160,51 @@ def review_forecast(
     valid=tuple(a.candidate_id for a in fast.selection.assessments if a.report.within_limits)
     if first is None or len(valid)<2:
         return AdviceReview('no_current_alternative',fast,lead)
+    def nominate(preference, observed, version, rationale, lease=None):
+        checked_at=finite_real(clock(),'verified monotonic time')
+        if checked_at<now:
+            return observed('invalid_forecast_clock')
+        if checked_at-sent>=max_age:
+            return observed('expired_wall_age')
+        if lease is not None and (rejected:=lease.check(checked_at,lead,lead_limit)):
+            return observed(rejected)
+
+        # Mint a local same-frame result *after* verifying geometry. The old
+        # publication contains no candidate mask and cannot supply these fields.
+        approval_until=min(checked_at+.05,sent+max_age)
+        if lease is not None:
+            metric_until=nextafter(lease.valid_until(lead,lead_limit),-float('inf'))
+            approval_until=min(approval_until,metric_until)
+            if approval_until<=checked_at:
+                return observed('metric_result_expired')
+        req=SlowRequest(f'{plan.plan_id}-forward-check',plan,checked_at,approval_until,sim_s,version)
+        result=SlowResult(req.request_id,plan.snapshot_id,plan.plan_id,plan.candidates_hash,req.model_version,
+                          RiskStatus.VETO,(first,),rationale,preferred_candidate_id=preference)
+        applied=arb.decide(plan,ready.motion,now_monotonic_s=checked_at,now_sim_s=sim_s,request=req,result=result,
+                           received_at_monotonic_s=checked_at)
+        finished_at=finite_real(clock(),'arbitration completed time')
+        if finished_at<checked_at:
+            return observed('invalid_forecast_clock')
+        if finished_at>=req.deadline_monotonic_s:
+            return observed('expired_during_arbitration')
+        if lease is not None and (rejected:=lease.check(finished_at,lead,lead_limit)):
+            return observed(rejected)
+        if not applied.slow.used:
+            return observed('rejected_fresh_nomination')
+        return observed('applied_fresh_forecast',applied)
+
+    if use_conflict_zone:
+        check=review_contact_zone(ready,event,first,valid,(lead,end-sim_s),camera_history,
+                                  contact_margin=CONTACT_MARGIN_M,clearance=CLEARANCE_MARGIN_M)
+
+        def observed_zone(disposition,action=fast):
+            return AdviceReview(disposition,action,lead,check.actor_id,check.camera)
+
+        if check.preference is None:
+            return observed_zone(check.disposition)
+        return nominate(check.preference,observed_zone,ZONE_MODEL_VERSION,
+                        f'Fresh observations confirm a path conflict in the advised zone with {check.actor_id}.')
+
     if end-sim_s>plan.candidates[0].trajectory.times_s[-1]:
         return AdviceReview('risk_window_outside_fresh_horizon',fast,lead)
     boxes=ready.forecast.scene.boxes
@@ -254,37 +304,9 @@ def review_forecast(
     if new_choice is None:
         return observed('no_supported_fresh_change')
 
-    checked_at=finite_real(clock(),'verified monotonic time')
-    if checked_at<now:
-        return observed('invalid_forecast_clock')
-    if checked_at-sent>=max_age:
-        return observed('expired_wall_age')
-    if added and (rejected:=metric_lease.check(checked_at,lead,lead_limit)):
-        return observed(rejected)
-
-    # Mint a local same-frame result *after* verifying geometry. The old
-    # publication contains no candidate mask and cannot supply these fields.
-    approval_until=min(checked_at+.05,sent+max_age)
-    if added:
-        metric_until=nextafter(metric_lease.valid_until(lead,lead_limit),-float('inf'))
-        approval_until=min(approval_until,metric_until)
-        if approval_until<=checked_at:
-            return observed('metric_result_expired')
     version=METRIC_MODEL_VERSION if added else FORWARD_MODEL_VERSION
-    req=SlowRequest(f'{plan.plan_id}-forward-check',plan,checked_at,approval_until,sim_s,version)
-    result=SlowResult(req.request_id,plan.snapshot_id,plan.plan_id,plan.candidates_hash,req.model_version,
-        RiskStatus.VETO,(first,),f'Current observation confirms the scheduled risk for {match.object_id}.',
-        preferred_candidate_id=new_choice)
-    applied=arb.decide(plan,ready.motion,now_monotonic_s=checked_at,now_sim_s=sim_s,request=req,result=result,
-                       received_at_monotonic_s=checked_at)
-    finished_at=finite_real(clock(),'arbitration completed time')
-    if finished_at<checked_at:
-        return observed('invalid_forecast_clock')
-    if finished_at>=req.deadline_monotonic_s:
-        return observed('expired_during_arbitration')
-    if added and (rejected:=metric_lease.check(finished_at,lead,lead_limit)):
-        return observed(rejected)
-    return observed('applied_fresh_forecast' if applied.slow.used else 'rejected_fresh_nomination',applied)
+    return nominate(new_choice,observed,version,f'Current observation confirms the scheduled risk for {match.object_id}.',
+                    lease=metric_lease if added else None)
 
 
 def _in_current_ego(event,snapshot,age_s):

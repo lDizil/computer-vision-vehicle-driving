@@ -46,18 +46,19 @@ class LiveForwardSession:
 
     def __init__(self,model: ObjectTimeHybrid,*,epoch_id: str,max_wall_age_s: float=6.,
                  clock: Callable[[],float]=monotonic,enable_camera_reobservation: bool=False,
-                 minimum_lead_s: float=.5):
+                 minimum_lead_s: float=.5,use_conflict_zone: bool=False):
         age=finite_real(max_wall_age_s,'maximum forecast age')
         lead=finite_real(minimum_lead_s,'minimum useful lead')
         if age<=0. or lead<=0.:
             raise ValueError('Forecast age and minimum lead must be positive')
-        if type(enable_camera_reobservation) is not bool:
-            raise ValueError('Camera reobservation must be enabled explicitly')
+        if type(enable_camera_reobservation) is not bool or type(use_conflict_zone) is not bool:
+            raise ValueError('Forecast confirmation features must be enabled explicitly')
         self._model=model
         self._epoch=identifier(epoch_id,'capture epoch')
         self._estimator=ForwardRiskEstimator(model)
         self._age=age
         self._lead=lead
+        self._use_conflict_zone=use_conflict_zone
         self._clock=clock
         self._arbiter=SafetyArbiter(_LIMITS,_BRAKING)
         self._worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='mv-forward')
@@ -66,7 +67,7 @@ class LiveForwardSession:
         self._capture: CameraSnapshot|None=None
         self._status='not_requested'
         self._closed=False
-        self._views=deque(maxlen=23) if enable_camera_reobservation else None
+        self._views=deque(maxlen=23) if enable_camera_reobservation or use_conflict_zone else None
 
     def advance(self,previous,current,previous_high,current_high,*,epoch_id: str) -> ForwardFrameDecision:
         if self._closed:
@@ -98,7 +99,8 @@ class LiveForwardSession:
         check=None
         if self._publication is not None:
             check=review_forecast(ready,self._publication,epoch_id=self._epoch,clock=self._clock,max_wall_age_s=self._age,
-                                  minimum_lead_s=self._lead,camera_history=self._observations(current))
+                                  minimum_lead_s=self._lead,camera_history=self._observations(current),
+                                  use_conflict_zone=self._use_conflict_zone)
             if check.disposition in ('expired_wall_age','risk_window_too_late','invalid_forecast_clock','expired_during_arbitration'):
                 self._publication=None
         # Keep the identical current Fast decision for the transport to fall
