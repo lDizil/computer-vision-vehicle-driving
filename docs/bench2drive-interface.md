@@ -92,3 +92,17 @@ export PYTHONPATH="$CARLA_ROOT/PythonAPI/carla:$CARLA_EGG:$B2D_ROOT/leaderboard:
 ```
 
 Сохраняем не только итоговый JSON: нужны номера и времена сенсоров, реально применённые команды, новые RGB после `tick`, wall-time и исходы маршрута. Один smoke не проверяет целевые метрики Word и не эквивалентен NAVSIM/replay.
+
+## Предварительная проверка официального маршрута
+
+```sh
+python3.7 scripts/bench2drive/preflight_carla_0915.py \
+  --routes "$B2D_ROOT/leaderboard/data/drivetransformer_bench2drive_dev10.xml" \
+  --carla-root "$CARLA_ROOT"
+```
+
+Проверяем точный XML версии `0.0.4` (Town13, `ParkingCrossingPedestrian`, 60 точек, 118,025 м по XY, подъём 1,6 м), архитектуру бинарника, платформу и версию Python. Можно добавить `--rpc-port` к своему уже запущенному серверу на loopback: сверяются версии клиента и сервера 0.9.15, доступность Town13 и запрет `no_rendering_mode`; карта и мир не меняются. Отсутствие проблем в метаданных ничего не говорит о полноте RGB, калибровке или достаточности производительности.
+
+На проверенном Mac `Darwin/arm64` этот префлайт подтвердил маршрут, но выявил отсутствие подходящего локального серверного профиля. Официальный [тег контейнера](https://hub.docker.com/layers/carlasim/carla/0.9.15/images/sha256-1af47c314443f4a2d0869ac399c5b5eabde138a5bc39dd31dcbb1540e22f5588) — `linux/amd64`; возможность рендерить его на Mac не подтверждена. [Off-screen и no-rendering различаются](https://carla.readthedocs.io/en/0.9.15/adv_rendering_options/#off-screen-vs-no-rendering): во втором режиме камера не даёт нужного изображения. Базовый пакет и карты не скачивали.
+
+Для первого фактического запуска нужны Linux `amd64` с проверенным Vulkan-рендером, карты и отдельная переносимая модельная среда. [Evaluator сам запускает CARLA](https://raw.githubusercontent.com/Thinklab-SJTU/Bench2Drive/0.0.4/leaderboard/leaderboard/leaderboard_evaluator.py#L179-L225); одного удалённого `--host` недостаточно. Для неизменённого evaluator оставляем Python 3.7: [его парсер вызывает `Element.getchildren()`](https://raw.githubusercontent.com/Thinklab-SJTU/Bench2Drive/0.0.4/leaderboard/leaderboard/utils/route_parser.py#L104-L124). Прежде чем запускать оба режима на маршруте, получить минимум 12 последовательных полных пакетов девяти датчиков и измерить оптику, заднюю ось, планарность и рулевую характеристику на фактическом автомобиле. Префлайт этот запуск не заменяет.

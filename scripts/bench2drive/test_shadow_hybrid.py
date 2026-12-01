@@ -273,6 +273,29 @@ def test_pixel_first_source_passes_only_the_measured_surface_to_the_bridge(causa
     assert invalid.arbitration.selection.candidate_id=='maintain' and not invalid.arbitration.slow.used
 
 
+def test_sparse_range_conflict_cannot_fall_back_to_an_old_or_dense_screen(causal_laboratory_frames, observed, monkeypatch):
+    _,pairs=causal_laboratory_frames
+    source=pairs[2]
+    model=ScriptedInputs()
+    original=OcclusionRiskEstimator(model,measured_surface=True).inspect(
+        model.prepare_fast(source.previous.low,source.current.low),source.previous.high,source.current.high)
+    _,target,ready,_=observed
+    assert isinstance(original.event,SurfaceOcclusionForecast)
+
+    def competing(high,screen,anchor,*,source_rig_id):
+        assert high is target.current.high and screen is original.event.source_screen
+        assert source_rig_id==high.rig_id and anchor==original.event.world_anchor
+        return SimpleNamespace(screen=None,disposition='competing_current_range')
+
+    monkeypatch.setattr('hybrid_drive.experiments.sparse_screen_recheck.recheck_sparse_screen',competing)
+    monkeypatch.setattr('hybrid_drive.experiments.forward_advisory._forecast_shadow_line',
+                        lambda *_: pytest.fail('A competing current range must not borrow a dense result'))
+    check=review_forecast(ready,PublishedForecast(original.event,SESSION,0.,1.5),epoch_id=SESSION,
+                          clock=lambda:2.5,occlusion_capture=target.current.high,use_sparse_surface=True)
+    assert check.disposition=='sparse_competing_current_range'
+    assert not check.arbitration.slow.used and check.arbitration.selection.candidate_id=='maintain'
+
+
 def test_held_command_does_not_inherit_clearance_from_a_nominal_jerk_ramp(observed):
     _,_,ready,_=observed
     actor=ForecastObject('edge-overlap',(0.,2.2,.9),(.56,.48,1.8),0.,(0.,-4.),.9)

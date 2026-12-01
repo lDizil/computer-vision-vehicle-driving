@@ -68,22 +68,24 @@ class LiveForwardSession:
         lag=finite_real(surface_lab_delivery_lag_s,'laboratory advice delivery lag')
         if age<=0. or lead<=0.:
             raise ValueError('Forecast age and minimum lead must be positive')
-        if not 0.<=lag<=6. or (lag and shadow_mode not in ('surface','surface-viable')):
+        surface_modes=('surface','surface-viable','surface-sparse')
+        if not 0.<=lag<=6. or (lag and shadow_mode not in surface_modes):
             raise ValueError('A capture-domain delay is only supported by the surface laboratory')
         if (any(type(flag) is not bool for flag in (enable_camera_reobservation,use_conflict_zone))
-                or shadow_mode not in (None,'box','surface','surface-viable')
+                or shadow_mode not in (None,'box',*surface_modes)
                 or (shadow_mode is not None and (use_conflict_zone or enable_camera_reobservation))):
             raise ValueError('Select one explicitly enabled forecast confirmation strategy')
         self._model=model
         self._epoch=identifier(epoch_id,'capture epoch')
         self._estimator=(ForwardRiskEstimator(model) if shadow_mode is None else
-                         OcclusionRiskEstimator(model,measured_surface=shadow_mode in ('surface','surface-viable')))
+                         OcclusionRiskEstimator(model,measured_surface=shadow_mode in surface_modes))
         self._age=age
         self._lead=lead
         self._delivery_lag=lag
         self._use_conflict_zone=use_conflict_zone
         self._use_occlusion=shadow_mode is not None
         self._require_viable_stop=shadow_mode=='surface-viable'
+        self._use_sparse_surface=shadow_mode=='surface-sparse'
         self._clock=clock
         self._arbiter=SafetyArbiter(_LIMITS,_BRAKING)
         self._worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='mv-forward')
@@ -127,7 +129,8 @@ class LiveForwardSession:
                                   minimum_lead_s=self._lead,camera_history=self._observations(current),
                                   use_conflict_zone=self._use_conflict_zone,
                                   occlusion_capture=current_high if self._use_occlusion else None,
-                                  require_viable_stop=self._require_viable_stop)
+                                  require_viable_stop=self._require_viable_stop,
+                                  use_sparse_surface=self._use_sparse_surface)
             if check.disposition in ('expired_wall_age','risk_window_too_late','invalid_forecast_clock',
                                      'expired_during_arbitration','shadow_boundary_no_longer_ahead'):
                 self._publication=None

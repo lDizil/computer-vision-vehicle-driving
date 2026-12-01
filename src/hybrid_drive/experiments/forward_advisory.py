@@ -35,6 +35,7 @@ FORWARD_MODEL_VERSION = 'forward-risk-revalidated-v1'
 ZONE_MODEL_VERSION = 'forward-risk-zone-v1'
 OCCLUSION_MODEL_VERSION = 'forward-shadow-lab-v1'
 SURFACE_MODEL_VERSION = 'forward-surface-lab-v1'
+SPARSE_SURFACE_MODEL_VERSION = 'forward-surface-sparse-lab-v1'
 METRIC_MODEL_VERSION = 'forward-risk-depth-surface-v1'
 CONTACT_MARGIN_M = .05
 CLEARANCE_MARGIN_M = .25
@@ -162,12 +163,15 @@ def review_forecast(
     clock: Callable[[], float] = monotonic, max_wall_age_s: float = 6., minimum_lead_s: float = .5,
     camera_history: tuple = (), metric_lease: MetricFrameLease | None = None,
     use_conflict_zone: bool = False, occlusion_capture=None, require_viable_stop: bool = False,
+    use_sparse_surface: bool = False,
 ) -> AdviceReview:
     """Recheck the hazard and nominate only a newly justified candidate."""
     if (type(use_conflict_zone) is not bool or (use_conflict_zone and metric_lease is not None)
             or (occlusion_capture is not None and (use_conflict_zone or metric_lease is not None))
-            or type(require_viable_stop) is not bool or (
-                require_viable_stop and (occlusion_capture is None or not isinstance(publication.event,SurfaceOcclusionForecast)))):
+            or type(require_viable_stop) is not bool or type(use_sparse_surface) is not bool
+            or ((require_viable_stop or use_sparse_surface) and
+                (occlusion_capture is None or not isinstance(publication.event,SurfaceOcclusionForecast)))
+            or (require_viable_stop and use_sparse_surface)):
         raise ValueError('Select one explicit forecast confirmation strategy')
     now=finite_real(clock(),'current monotonic time')
     epoch=identifier(epoch_id,'capture epoch')
@@ -243,7 +247,10 @@ def review_forecast(
         _same_capture(ready.current,occlusion_capture)
         if not same_wire_rgb(ready.current,occlusion_capture):
             return AdviceReview('unbound_shadow_pixels',fast,lead)
-        line,status=_forecast_shadow_line(event,ready.current,occlusion_capture)
+        if use_sparse_surface:
+            line,status=_sparse_shadow_line(event,occlusion_capture)
+        else:
+            line,status=_forecast_shadow_line(event,ready.current,occlusion_capture)
         if line is None:
             return AdviceReview(status,fast,lead)
         check=review_shadow_choice(ready,line,first,valid,held_only=isinstance(event,SurfaceOcclusionForecast),
@@ -263,6 +270,7 @@ def review_forecast(
                                     no_path_until_monotonic_s=min(checked+.05,sent+max_age))
             return observed_shadow(check.disposition)
         version=('forward-surface-viability-lab-v1' if require_viable_stop else
+                 SPARSE_SURFACE_MODEL_VERSION if use_sparse_surface else
                  (SURFACE_MODEL_VERSION if isinstance(event,SurfaceOcclusionForecast) else OCCLUSION_MODEL_VERSION))
         return nominate(check.preference,observed_shadow,version,
                         'Current stereo geometry confirms a side shadow and a smaller admissible approach step.')
@@ -400,6 +408,14 @@ def _forecast_shadow_line(event, low, high):
     if not consistent_rear(event.source_surfaces,observed.evidence.surfaces):
         return None,'shadow_source_range_changed'
     return observed.evidence.guard_line_x_m,'confirmed'
+
+
+def _sparse_shadow_line(event, high):
+    from hybrid_drive.experiments.sparse_screen_recheck import recheck_sparse_screen
+
+    result=recheck_sparse_screen(high,event.source_screen,event.world_anchor,source_rig_id=event.rig_id)
+    line=shadow_line_from_surface(high,result.screen) if result.screen is not None else None
+    return line,('side_shadow_not_confirmed' if result.screen is not None else f'sparse_{result.disposition}')
 
 
 def _in_current_ego(event,snapshot,age_s):

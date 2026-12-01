@@ -21,7 +21,7 @@ _MAX_LOCAL_FRAME_S = 30.
 _MAX_PAUSED_WAIT_S = 8.
 _POLL_S = .002
 _SHADOW_MODES = {'forward-shadow-lab':'box', 'forward-surface-lab':'surface',
-                 'forward-surface-viability-lab':'surface-viable'}
+                 'forward-surface-viability-lab':'surface-viable','forward-surface-sparse-lab':'surface-sparse'}
 _FORWARD_MODES = ('forward', 'forward-zone', *_SHADOW_MODES)
 SLOW_MODES = ('fast', 'timed', *_FORWARD_MODES)
 _FORWARD_MAX_BUDGET = 1.
@@ -88,7 +88,7 @@ class BenchFrameWorker:
         if slow_mode not in SLOW_MODES or (slow_mode!='timed' and (self._wait or paused_simulator)):
             raise ValueError('Only the timed mode may use same-frame waits')
         lag = _seconds(surface_lab_delivery_lag_s,'laboratory advice delivery lag',_FORWARD_MAX_AGE)
-        if lag and _SHADOW_MODES.get(slow_mode) not in ('surface','surface-viable'):
+        if lag and _SHADOW_MODES.get(slow_mode) not in ('surface','surface-viable','surface-sparse'):
             raise ValueError('A capture-domain delay is only supported by the surface laboratory')
         if slow_mode in _FORWARD_MODES and (self._reply_budget>_FORWARD_MAX_BUDGET or self._slow_budget>_FORWARD_MAX_AGE):
             raise ValueError('Forward mode needs a bounded frame deadline (up to 1s) and forecast age (up to 6s)')
