@@ -1,8 +1,8 @@
 """A forecast hypothesis is rechecked on a new plan, never promoted to an old veto."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
-from math import atan2, cos, sin
+from dataclasses import dataclass, replace
+from math import atan2, cos, nextafter, sin
 from time import monotonic
 
 import numpy as np
@@ -14,6 +14,7 @@ from hybrid_drive.experiments.camera_reobservation import (
     CameraReobservation, VisualSeed, localized_region, reobserve_actor,
 )
 from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
+from hybrid_drive.experiments.metric_region_support import DepthAssociation, MetricFrameLease, associate_metric_pair
 from hybrid_drive.experiments.object_time_hybrid import PreparedObjectTime
 from hybrid_drive.fast.forecast_proposals import ForecastObject
 from hybrid_drive.geometry.rigid import invert_pose
@@ -23,6 +24,7 @@ from hybrid_drive.safety.timed_contact import measure_timed_contacts
 
 
 FORWARD_MODEL_VERSION = 'forward-risk-revalidated-v1'
+METRIC_MODEL_VERSION = 'forward-risk-depth-surface-v1'
 CONTACT_MARGIN_M = .05
 CLEARANCE_MARGIN_M = .25
 
@@ -101,6 +103,7 @@ class AdviceReview:
     remaining_lead_s: float | None = None
     matched_actor_id: str | None = None
     camera: CameraReobservation | None = None
+    metric: DepthAssociation | None = None
 
 
 def world_track(actor: ForecastObject,snapshot) -> WorldTrack:
@@ -115,7 +118,7 @@ def world_track(actor: ForecastObject,snapshot) -> WorldTrack:
 def review_forecast(
     ready: PreparedObjectTime, publication: PublishedForecast, *, epoch_id: str,
     clock: Callable[[], float] = monotonic, max_wall_age_s: float = 6., minimum_lead_s: float = .5,
-    camera_history: tuple = (),
+    camera_history: tuple = (), metric_lease: MetricFrameLease | None = None,
 ) -> AdviceReview:
     """Re-observe the same actor and nominate only a newly justified candidate."""
     now=finite_real(clock(),'current monotonic time')
@@ -158,30 +161,59 @@ def review_forecast(
     assumed=_in_current_ego(event,ready.current,sim_s-source_t)
     matches=tuple(a for a in boxes if assumed is not None and _metric_relationship(a,assumed) is not None
                   and abs(sin(a.yaw-assumed.yaw))<=.5)
-    camera=None
+    camera=metric=None
+    added=()
     if not matches and camera_history:
         camera=reobserve_actor(event.source_region,event.source_capture_sha256,ready.current,
                                event.track.size_wlh,camera_history,boxes)
         matches=tuple(a for a in boxes if a.object_id==camera.actor_id)
+        if not matches and metric_lease is not None:
+            if (len(camera_history)<2 or
+                    (camera_history[-2].content_sha256,camera_history[-1].content_sha256)!=
+                    (metric_lease.previous_canonical_sha256,metric_lease.current_canonical_sha256)
+                    or camera_history[-1].content_sha256!=ready.current.content_sha256):
+                return AdviceReview('metric_history_mismatch',fast,lead,camera=camera)
+            rejected=metric_lease.check(now,lead,lead_limit)
+            if rejected:
+                return AdviceReview(rejected,fast,lead,camera=camera)
+            # Do not try another source to break a visibly ambiguous tie.
+            if camera.status in ('competing_current_boxes','stationary_projection_not_ruled_out'):
+                return AdviceReview('current_track_missing_or_ambiguous',fast,lead,camera=camera)
+            metric=associate_metric_pair(metric_lease.pair,camera,camera_history,event.source_region.camera_name)
+            if metric.actor is not None:
+                candidate=metric.actor
+                if any(not .65<=a/b<=1.55 for a,b in zip(candidate.size_wlh,event.track.size_wlh,strict=True)):
+                    return AdviceReview('metric_actor_shape_disagrees',fast,lead,camera=camera,metric=metric)
+                root='local-metric+'+candidate.object_id
+                anchor=replace(candidate,object_id=root)
+                still=replace(anchor,object_id=root+'+stationary',velocity_xy=(0.,0.))
+                added=(anchor,still)
+                if {b.object_id for b in boxes}&{a.object_id for a in added}:
+                    raise ValueError('Independent metric proposal identities collide with Fast')
+                matches=(anchor,)
+                boxes+=added
     if len(matches)!=1:
-        return AdviceReview('current_track_missing_or_ambiguous',fast,lead,camera=camera)
+        return AdviceReview('current_track_missing_or_ambiguous',fast,lead,camera=camera,metric=metric)
     match,=matches
 
     def observed(disposition,action=fast):
-        return AdviceReview(disposition,action,lead,match.object_id,camera)
+        return AdviceReview(disposition,action,lead,match.object_id,camera,metric)
 
     if not _visible_height(match) or localized_region(match,ready.current) is None:
         return observed('no_current_actor_pixels')
 
     contacts=measure_timed_contacts(plan,boxes)
     pending=frozenset(unresolved_anchor_boxes(contacts,boxes,ready.current))
-    if match.object_id in pending:
+    supporting=(match.object_id,) if not added else tuple(a.object_id for a in added)
+    if pending.intersection(supporting):
         return observed('unlocalized_current_overlap')
-    actor_index=contacts.actor_ids.index(match.object_id)
+    indices=[contacts.actor_ids.index(name) for name in supporting]
     times=np.array(contacts.times_s)
     in_window=(times>=lead)&(times<=end-sim_s)
-    original=contacts.gaps[contacts.candidate_ids.index(first),actor_index]
-    risky=in_window & (original<=-CONTACT_MARGIN_M)
+    original=contacts.gaps[contacts.candidate_ids.index(first),indices]
+    # The independent velocity is one hypothesis; do not rely on it if the
+    # directly observed region is also compatible with a stationary actor.
+    risky=in_window & (original<=-CONTACT_MARGIN_M).all(axis=0)
     if camera is None:
         # The metric-only path must agree not only now, but at the future event.
         dx,dy,vx,vy,_,tolerance=_metric_relationship(match,assumed)
@@ -207,9 +239,13 @@ def review_forecast(
                     (road_first.first_offroad_s is None or road_alt.first_offroad_s<road_first.first_offroad_s))):
             continue
         alt_frame=contacts.gaps[contacts.candidate_ids.index(candidate_id)]
-        if (alt_frame[actor_index,risky]<CLEARANCE_MARGIN_M).any() or (alt_frame[:,in_window]<=0.).any():
+        if (alt_frame[indices][:,risky]<CLEARANCE_MARGIN_M).any() or (alt_frame[:,in_window]<=0.).any():
             continue
-        pair=contacts.compare(first,candidate_id,frozenset({match.object_id}),unlocalized_at_anchor=pending)
+        if added and (alt_frame[indices][:,1:]<=0.).any():
+            # A promised repair cannot just postpone this actor's measured
+            # conflict to another representable instant of the fresh plan.
+            continue
+        pair=contacts.compare(first,candidate_id,frozenset(supporting),unlocalized_at_anchor=pending)
         if pair.introduced or pair.prolonged_initial_contact or pair.deepened_contact or pair.unresolved_initial_contact:
             continue
         risk=contacts.residual_risk(candidate_id,frozenset(contacts.actor_ids),pending)
@@ -223,11 +259,19 @@ def review_forecast(
         return observed('invalid_forecast_clock')
     if checked_at-sent>=max_age:
         return observed('expired_wall_age')
+    if added and (rejected:=metric_lease.check(checked_at,lead,lead_limit)):
+        return observed(rejected)
 
     # Mint a local same-frame result *after* verifying geometry. The old
     # publication contains no candidate mask and cannot supply these fields.
-    req=SlowRequest(f'{plan.plan_id}-forward-check',plan,checked_at,min(checked_at+.05,sent+max_age),
-                    sim_s,FORWARD_MODEL_VERSION)
+    approval_until=min(checked_at+.05,sent+max_age)
+    if added:
+        metric_until=nextafter(metric_lease.valid_until(lead,lead_limit),-float('inf'))
+        approval_until=min(approval_until,metric_until)
+        if approval_until<=checked_at:
+            return observed('metric_result_expired')
+    version=METRIC_MODEL_VERSION if added else FORWARD_MODEL_VERSION
+    req=SlowRequest(f'{plan.plan_id}-forward-check',plan,checked_at,approval_until,sim_s,version)
     result=SlowResult(req.request_id,plan.snapshot_id,plan.plan_id,plan.candidates_hash,req.model_version,
         RiskStatus.VETO,(first,),f'Current observation confirms the scheduled risk for {match.object_id}.',
         preferred_candidate_id=new_choice)
@@ -238,6 +282,8 @@ def review_forecast(
         return observed('invalid_forecast_clock')
     if finished_at>=req.deadline_monotonic_s:
         return observed('expired_during_arbitration')
+    if added and (rejected:=metric_lease.check(finished_at,lead,lead_limit)):
+        return observed(rejected)
     return observed('applied_fresh_forecast' if applied.slow.used else 'rejected_fresh_nomination',applied)
 
 

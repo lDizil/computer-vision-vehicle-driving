@@ -50,6 +50,7 @@ class CameraReobservation:
     current_roi_xyxy: Region | None = None
     roi_iou: float | None = None
     previous_roi_iou: float | None = None
+    previous_roi_xyxy: Region | None = None
 
 
 def localized_region(actor, snapshot):
@@ -209,7 +210,7 @@ def _track_and_match(seed, source_size, frames, views, boxes):
             stationary_not_ruled_out = True
             continue
         options.append((actor.object_id, iou, comparisons[0][0]))
-    fields = dict(steps=len(views)-1, source_points=count, remaining_points=len(pts), current_roi_xyxy=current_region)
+    fields = dict(steps=len(views)-1, source_points=count, remaining_points=len(pts), current_roi_xyxy=current_region, previous_roi_xyxy=tracked_regions[-2])
     if len(overlap) > 1:
         return CameraReobservation('competing_current_boxes', **fields)
     if not options:
