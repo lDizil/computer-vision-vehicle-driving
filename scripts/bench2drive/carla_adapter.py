@@ -12,8 +12,8 @@ from PIL import Image
 
 from carla_steering import SimulatorSteeringProfile, request_steering
 from carla_wire import (
-    CAMERA_MOUNTS, CAMERA_NAMES, CAMERA_SHAPE, FOV_DEG, FRAME_PERIOD_US, HEIGHT, WIDTH,
-    ControlReply, FrameStamp, RawObservation, stop_reply,
+    CAMERA_MOUNTS, CAMERA_NAMES, CAMERA_SHAPE, FOV_DEG, HEIGHT, WIDTH,
+    ControlReply, FrameStamp, RawObservation, matches_fixed_tick_grid, stop_reply,
 )
 from hybrid_drive.contracts._validation import finite_real
 from hybrid_drive.contracts.motion import EgoMotion
@@ -95,8 +95,7 @@ class SensorHistory:
         if self._last_frame is not None and stamp.frame <= self._last_frame:
             raise ValueError("Duplicate or out-of-order CARLA frame")
         if self._first is not None:
-            expected_us = self._first.sim_us + (stamp.frame - self._first.frame) * FRAME_PERIOD_US
-            if abs(stamp.sim_us - expected_us) > 1:
+            if not matches_fixed_tick_grid(self._first, stamp):
                 raise ValueError("Frame number and game clock disagree at fixed 20 Hz")
         previous = self._by_frame.get(stamp.frame - HISTORY_TICKS)
         current = _snapshot_pair(packet, self._rig, self._rig_id)

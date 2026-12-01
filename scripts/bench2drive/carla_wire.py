@@ -61,6 +61,16 @@ class FrameStamp:
         object.__setattr__(self, "sim_us", int(self.sim_us))
 
 
+def matches_fixed_tick_grid(first, stamp):
+    """Allow microsecond rounding and CARLA's float32 serialization of a 50 ms tick."""
+    ticks = stamp.frame - first.frame
+    if stamp.session != first.session or ticks <= 0:
+        return False
+    drift_us = abs(stamp.sim_us - first.sim_us - ticks * FRAME_PERIOD_US)
+    # float32(0.05) differs by 0.000745058 microseconds per tick.
+    return drift_us * 1_000_000 <= 1_000_000 + ticks * 746
+
+
 @dataclass(frozen=True)
 class NavFix:
     """Supplied by a trusted same-frame navigation source, not the simulator actor API."""

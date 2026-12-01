@@ -61,3 +61,33 @@ PYTHONPATH=src:scripts/bench2drive python -m pytest -q -p no:cacheprovider scrip
 Локальный тест передал в отдельный процесс два настоящих по размеру шестикамерных пакета. Первый вернул отказ без истории, второй — привязанную к кадру команду торможения из штатного арбитра. Модели в этом тесте скриптовые; интервал между двумя наблюдениями — 0,5 с. Также проверены просрочка, отсутствие допустимого пути, перепутанный кадр и повреждённый пакет.
 
 Чтобы запустить [Dev10 маршрут 3255](https://github.com/Thinklab-SJTU/Bench2Drive/blob/0.0.4/leaderboard/data/drivetransformer_bench2drive_dev10.xml#L86-L161) в `SENSORS`, нужны выделенный Linux GPU-стенд CARLA + AdditionalMaps, подтверждение частоты датчиков и измеренные задняя ось, оптика и steering curve, доверенная фабрика с реальными весами и проверка её worker через transport-supervisor и полноценный reactive замер. Виртуальные часы офлайн-сравнения в эту связь не переносим.
+
+## Подключение evaluator
+
+`scripts/bench2drive/mv_bench2drive_agent.py` реализует контракт [AutonomousAgent 0.0.4](https://raw.githubusercontent.com/Thinklab-SJTU/Bench2Drive/0.0.4/leaderboard/leaderboard/autoagents/autonomous_agent.py): шесть RGB и три навигационных датчика из **одного** `GameTime`-кадра → `FrameSupervisor` → `VehicleControl`. Состояние мира, акторы и карта не читаются. Нечёткий номер кадра, чужой ответ и тайм-аут не превращаются в команду. Навигация к глобальным waypoint не реализована: адаптер предназначен для smoke первого короткого маршрута, не для целого Dev10. Межкадровую связь, позу и вызов `tick` обеспечивает реальный evaluator, а не стендовый worker.
+
+Первый валидный кадр прогревает навигацию; первые десять wire-пакетов собирают 0,5 с истории. Сетка 20 Гц учитывает накопленное округление 50 мс, опубликованных [CARLA через float32](https://raw.githubusercontent.com/carla-simulator/carla/0.9.15/Unreal/CarlaUE4/Plugins/Carla/Source/Carla/Sensor/WorldObserver.cpp#L254-L285), не меняя исходные отметки времени. Это рассчитанная погрешность, не разрешение пропускать тики.
+
+На локальной фикстуре одного и того же 12-кадрового ряда отдельно проверили Fast-only (тяга и тормоз 0) и текущий Slow (тормоз 0,25). Тест реально поднимает subprocess и пересылает сенсорные пакеты, но **без CARLA, реальных весов и физики**. Проверена грамматика evaluator-части Python 3.7; исполняли тесты на 3.13.
+
+Конфигурация задаётся доверенным локальным JSON (`--agent-config`, абсолютный путь без `+`). Поля:
+
+- `project_root`, `worker_python`: абсолютные пути в рабочую копию и модельную среду Python ≥3.10.
+- `factory`: проверенная локальная `module:function`; для фабрики вне репозитория указываем абсолютный `factory_import_root`. Тестовая фабрика **не** загружает модель.
+- `rear_axle_in_actor_ue_m`, `planar_verified`, `pinhole_verified`, `steering_calibration`: только после подтверждения геометрии камер, навигации и контроллера на реальном профиле стенда. Не включать калибровочные флаги вместо измерений. Прототип продольных коэффициентов тоже надо проверить на Lincoln MKZ.
+- `startup_budget_s`, `frame_budget_s`, `slow_budget_s`: реальные часы, не время симуляции. Если проверена синхронная блокировка игрового тика, для исследования строго текущего ответа можно явно указать `synchronous_wait_verified: true` и `same_frame_wait_s`. Это замедляет физическую симуляцию относительно стены и **не подтверждает** 10/20 Гц в реальном времени. Опережающий режим в этом агенте не подключён.
+
+На подготовленном Linux GPU стенде (команда пока **не запускалась**, нужен минимум CARLA 0.9.15 с AdditionalMaps и доверенная фабрика с реальными весами):
+
+```sh
+cd "$B2D_ROOT"
+export CARLA_ROOT
+export PYTHONPATH="$CARLA_ROOT/PythonAPI/carla:$CARLA_EGG:$B2D_ROOT/leaderboard:$B2D_ROOT/scenario_runner:$MV_PROJECT_ROOT/scripts/bench2drive"
+"$EVALUATOR_PY37" leaderboard/leaderboard/leaderboard_evaluator.py \
+  --routes leaderboard/data/drivetransformer_bench2drive_dev10.xml \
+  --routes-subset 3255 --track SENSORS --repetitions 1 \
+  --agent "$MV_PROJECT_ROOT/scripts/bench2drive/mv_bench2drive_agent.py" \
+  --agent-config "$MV_VERIFIED_CONFIG" --traffic-manager-seed 0 --checkpoint "$MV_RESULTS_JSON"
+```
+
+Сохраняем не только итоговый JSON: нужны номера и времена сенсоров, реально применённые команды, новые RGB после `tick`, wall-time и исходы маршрута. Один smoke не проверяет целевые метрики Word и не эквивалентен NAVSIM/replay.

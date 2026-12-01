@@ -9,7 +9,7 @@ from math import asinh, cos, degrees, expm1, hypot, isfinite, pi, radians, sin, 
 from numbers import Integral, Real
 from typing import Optional, Tuple
 
-from carla_wire import FRAME_PERIOD_US, FrameStamp, NavFix
+from carla_wire import FRAME_PERIOD_US, FrameStamp, NavFix, matches_fixed_tick_grid
 
 
 GPS, IMU, SPEED = 'NAV_GNSS', 'NAV_IMU', 'NAV_SPEED'
@@ -90,8 +90,7 @@ class PlanarNavFixProducer:
         if self._last_frame is not None and stamp.frame <= self._last_frame:
             raise ValueError('Duplicate or out-of-order navigation frame')
         if self._first is not None:
-            expected = self._first.sim_us + (stamp.frame - self._first.frame) * FRAME_PERIOD_US
-            if abs(stamp.sim_us - expected) > 1:
+            if not matches_fixed_tick_grid(self._first, stamp):
                 raise ValueError('Navigation frame and game clock disagree at fixed 20 Hz')
         else:
             self._first = stamp
