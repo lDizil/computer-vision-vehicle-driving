@@ -165,3 +165,18 @@ def test_invalid_reference_timestamp_does_not_produce_paths(time):
 def test_invalid_object_geometry_or_confidence_fails_instead_of_silently_clearing_space(invalid, name):
     with pytest.raises(ValueError, match=name):
         replace(_object(1, 0), **invalid)
+
+
+def test_braking_refinement_adds_distinct_ramped_steps_without_replacing_the_original_candidates():
+    args="keyframe",REF_US,POSE,5.,()
+    original=propose_from_forecast(*args,initial_acceleration_mps2=0.)
+    refined=propose_from_forecast(*args,initial_acceleration_mps2=0.,refine_braking=True)
+    again=propose_from_forecast(*args,initial_acceleration_mps2=0.,refine_braking=True)
+    assert refined.plan.candidates_hash==again.plan.candidates_hash!=original.plan.candidates_hash
+    by_id={c.candidate_id:c.trajectory.poses for c in refined.plan.candidates}
+    assert _ids(refined)[:len(original.plan.candidates)]==_ids(original)
+    for candidate in original.plan.candidates:
+        np.testing.assert_array_equal(by_id[candidate.candidate_id],candidate.trajectory.poses)
+    first=[by_id[name][0,0] for name in ('ease_off','ease_brake_75','ease_brake_50','ease_brake_25','maintain')]
+    np.testing.assert_allclose(first,[2.45,2.4625,2.475,2.4875,2.5])
+    assert [r.candidate_id for r in refined.diagnostics]==_ids(refined)

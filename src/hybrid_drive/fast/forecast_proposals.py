@@ -92,6 +92,9 @@ _PROFILES = (
     ("ease_forward", 0.35),
     ("accelerate", 1.0),
 )
+# Divide the interval between coasting and the nominal easing profile. Add
+# choices after the existing nominal priorities; the default bank is unchanged.
+_BRAKING_REFINEMENT = (("ease_brake_25", -.3), ("ease_brake_50", -.6), ("ease_brake_75", -.9))
 # Diagnostic 4.5 x 1.9 m ego rectangle using the rear axle as the trajectory origin.
 _EGO_REAR_M = 1.0
 _EGO_FRONT_M = 3.5
@@ -108,6 +111,7 @@ def propose_from_forecast(
     objects: Sequence[ForecastObject],
     *,
     initial_acceleration_mps2: float | None = None,
+    refine_braking: bool = False,
 ) -> ForecastProposals:
     """Make and rank distinct forward-only candidates on a shared 2.5 s grid.
 
@@ -130,14 +134,18 @@ def propose_from_forecast(
     )
     if measured is not None and abs(measured)>30.:
         raise ValueError("Measured acceleration is outside the simulator planning envelope")
+    if type(refine_braking) is not bool:
+        raise ValueError("Braking refinement must be selected explicitly")
     ordered_objects = _ordered_objects(objects)
-    forecast_hash = _forecast_hash(snapshot_id, ref_time_us, reference_pose, speed, ordered_objects, measured)
+    forecast_hash = _forecast_hash(snapshot_id, ref_time_us, reference_pose, speed, ordered_objects, measured,
+                                   refine_braking)
+    profiles = (*_PROFILES, *_BRAKING_REFINEMENT) if refine_braking else _PROFILES
 
     times = np.arange(_POSE_COUNT * _SCORE_SUBSTEPS + 1) * (_INTERVAL_S / _SCORE_SUBSTEPS)
     footprints = _forecast_footprints(ordered_objects, times) if ordered_objects else None
     sampled_profiles = []
     scored = []
-    for priority, (name, acceleration) in enumerate(_PROFILES):
+    for priority, (name, acceleration) in enumerate(profiles):
         dense_x = _planning_profile_x(times, speed, acceleration, measured)
         sampled_x = dense_x[_SCORE_SUBSTEPS::_SCORE_SUBSTEPS]
         if any(np.max(np.abs(sampled_x - earlier)) <= _DUPLICATE_TOL_M for earlier in sampled_profiles):
@@ -176,7 +184,7 @@ def _ordered_objects(objects):
     return tuple(sorted(values, key=lambda obj: obj.object_id))
 
 
-def _forecast_hash(snapshot_id, ref_time_us, reference_pose, speed, objects, initial_ax):
+def _forecast_hash(snapshot_id, ref_time_us, reference_pose, speed, objects, initial_ax, refine_braking):
     payload = {
         "schema": "metric-proposals-v1",
         "snapshot_id": snapshot_id,
@@ -188,6 +196,8 @@ def _forecast_hash(snapshot_id, ref_time_us, reference_pose, speed, objects, ini
     if initial_ax is not None:
         payload["schema"]="metric-proposals-measured-jerk-v1"
         payload["initial_acceleration_mps2"]=initial_ax
+    if refine_braking:
+        payload["braking_refinement"]=_BRAKING_REFINEMENT
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 

@@ -109,7 +109,7 @@ def _projected_area(snapshot,rig,world_anchor):
 
 
 @lru_cache(maxsize=4)
-def _rectify(left,right):
+def _rectify(left,right,*,focal=_FOCAL):
     import cv2
 
     cams=left,right
@@ -118,7 +118,7 @@ def _rectify(left,right):
     if np.linalg.norm(separation[[0,2]])>1e-8 or separation[1]<.5:
         return None
     u,v=np.meshgrid(np.arange(_W,dtype=np.float32),np.arange(_H,dtype=np.float32))
-    rays=np.stack((np.ones_like(u),-(u-(_W-1)/2)/_FOCAL,-(v-(_H-1)/2)/_FOCAL),axis=-1)
+    rays=np.stack((np.ones_like(u),-(u-(_W-1)/2)/focal,-(v-(_H-1)/2)/focal),axis=-1)
     maps,mask=[],[]
     for c in cams:
         q=(rays @ c.ego_to_camera[:3,:3].T) @ c.intrinsic.T

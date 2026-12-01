@@ -41,7 +41,10 @@ class FastSceneResult:
 class FrozenSceneFast:
     """Run the previously measured object and road heads on one camera bundle."""
 
-    def __init__(self,box_fit: Path,road_fit: Path):
+    def __init__(self,box_fit: Path,road_fit: Path,*,refine_braking: bool=False):
+        if type(refine_braking) is not bool:
+            raise ValueError("Braking refinement is a trusted laboratory setting")
+        self.refine_braking=refine_braking
         _fit_record(box_fit, OBJECT_FIT_SHA)
         road_record=_fit_record(road_fit, ROAD_FIT_SHA)
         self.road_threshold=road_record["arms"]["ground_history"]["thresholds"]["drivable"]
@@ -65,7 +68,8 @@ class FrozenSceneFast:
         base=propose_from_forecast(snapshot.snapshot_id,snapshot.ref_time_us,
                                    Pose2D(float(pose[0,3]),float(pose[1,3]),atan2(pose[1,0],pose[0,0])),
                                    max(0,raw_speed),boxes,
-                                   initial_acceleration_mps2=snapshot.motion.ax_mps2 if snapshot.motion else None)
+                                   initial_acceleration_mps2=snapshot.motion.ax_mps2 if snapshot.motion else None,
+                                   refine_braking=self.refine_braking)
         scene=FastScene(snapshot.snapshot_id,snapshot.content_sha256,snapshot.ref_time_us,boxes,base.plan,road)
         rank=rank_paired_road_candidates(
             scene.plan.candidates,{d.candidate_id:d.first_overlap_s is None for d in base.diagnostics},

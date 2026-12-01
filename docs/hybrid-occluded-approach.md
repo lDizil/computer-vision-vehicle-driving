@@ -61,3 +61,5 @@ python scripts/bench2drive/verify_reactive_occlusion.py --help
 Прошли **242 теста** стенда, арбитража и смежных контрактов. Детерминированная контрольная трасса `long/near_stereo` без замеров wall-time: `635a97aa1f8a57c8a98b28b33c1371e9341c43f917c3775aa124a13ceecded1e`. Запечатанные первичные стереооценки до сверки с оракулом: `30a97f5df77160eb0fb5dff4f257e3ad90f1dccd440118fbdae779b6affdcfca`.
 
 Сводка шести нативных реактивных трасс: `3420cba29d68514885ea8e0d172fcb63a1727e84bd31670fa5627ca312918059`.
+
+[Дальше: восстановление темпа и измеримость боковых подходов](hybrid-pace-recovery.md).
