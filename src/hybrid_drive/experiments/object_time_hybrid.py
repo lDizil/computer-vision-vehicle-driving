@@ -103,6 +103,14 @@ class ObjectTimeHybrid:
                 independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]], *,
                 prelabel_observer: Callable[...,dict] | None = None) -> ObjectTimeComparison:
         ready = self.prepare_fast(previous,current)
+        return self.compare_prepared(ready,independent_pair,prelabel_observer=prelabel_observer)
+
+    def compare_prepared(self, ready: PreparedObjectTime,
+                         independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]], *,
+                         prelabel_observer: Callable[...,dict] | None = None) -> ObjectTimeComparison:
+        """Use exactly this Fast plan across research modes, without preparing it again."""
+        if not isinstance(ready,PreparedObjectTime):
+            raise TypeError('Expected one actual prepared Fast observation')
         e = self._observe_prepared(ready,independent_pair,prelabel_observer=prelabel_observer)
         decisions = compare_timed_paths(ready.plan,ready.motion,e.shared_evidence,e.independent_margins,e.shared,e.independent,
                                         e.visible,e.road_edges,agreement=e.agreement,unlocalized_shared=e.unlocalized_shared,

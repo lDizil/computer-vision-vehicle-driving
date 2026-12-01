@@ -6,6 +6,7 @@ from math import cos,sin
 import numpy as np
 import torch
 
+from hybrid_drive.contracts._validation import finite_real
 from hybrid_drive.contracts.planning import Candidate
 from hybrid_drive.contracts.trajectory import Trajectory
 from hybrid_drive.experiments.forward_advisory import (
@@ -119,9 +120,16 @@ class ForwardRiskEstimator:
         grounded=[row for row in geometry if row[2] in visible]
         if not grounded:
             return ForecastComputation('actor_not_in_bridge',None,len(geometry))
-        margins=self._model._scores(prepared.features,hypothesis,tuple(c.candidate_id for c in eligible))
+        paths=tuple(c.candidate_id for c in eligible)
+        margins=self._model._scores(prepared.features,hypothesis,paths)
         if prepared.features.feature_maps._version!=prepared.feature_version:
             raise ValueError('Forward review modified shared features')
+        try:
+            if not isinstance(margins,dict) or set(margins)!=set(paths):
+                raise ValueError('The risk readout must cover the exact hypothesis paths')
+            margins={key:finite_real(value,'forward risk score') for key,value in margins.items()}
+        except ValueError:
+            return ForecastComputation('invalid_slow_readout',None,len(geometry),True)
         for start,end,name,alternative in grounded:
             if margins[alternative]>=margins[lead]:
                 continue

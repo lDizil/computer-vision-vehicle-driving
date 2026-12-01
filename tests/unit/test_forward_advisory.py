@@ -445,3 +445,10 @@ def test_camera_ego_motion_does_not_confirm_a_moving_object_from_static_pixels(v
     result = review_forecast(ready,replace(pub,event=event),epoch_id=EPOCH,clock=lambda:3.5,camera_history=frames)
     assert result.camera.status == "stationary_projection_not_ruled_out", result.camera
     assert result.arbitration.selection.candidate_id == "maintain"
+
+
+def test_nonfinite_long_horizon_preference_cannot_publish(warning):
+    model, ready, _ = warning
+    model._scores = lambda *_: {"maintain":1., "brake":float("nan")}
+    result = ForwardRiskEstimator(model).inspect(ready, ready.previous, ready.current)
+    assert result.disposition == "invalid_slow_readout" and result.event is None
