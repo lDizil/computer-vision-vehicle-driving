@@ -16,7 +16,7 @@ from srunner.scenariomanager.timer import GameTime
 
 from carla_frame_supervisor import FrameSupervisor
 from carla_navfix import PlanarNavFixProducer, SENSOR_IDS as NAV_IDS
-from carla_wire import CAMERA_NAMES, camera_sensor_specs, pack_sensors, resolve_reply
+from carla_wire import CAMERA_NAMES, CAMERA_PROFILES, camera_sensor_specs, pack_sensors, resolve_reply
 
 
 _ALL_IDS = frozenset(CAMERA_NAMES) | NAV_IDS
@@ -27,7 +27,7 @@ _CONFIG_KEYS = frozenset((
     'rear_axle_in_actor_ue_m', 'planar_verified', 'pinhole_verified', 'steering_calibration',
     'startup_budget_s', 'frame_budget_s', 'slow_budget_s',
 ))
-_OPTIONAL_KEYS = frozenset(('factory_import_root', 'same_frame_wait_s', 'synchronous_wait_verified', 'slow_mode'))
+_OPTIONAL_KEYS = frozenset(('factory_import_root', 'same_frame_wait_s', 'synchronous_wait_verified', 'slow_mode', 'camera_profile', 'stereo_restart'))
 
 
 def get_entry_point():
@@ -56,7 +56,7 @@ class MVBench2DriveAgent(AutonomousAgent):
         self._loop = _load_loop(path_to_conf_file.partition('+')[0], uuid4().hex)
 
     def sensors(self):
-        return camera_sensor_specs() + self._loop.navigation.sensor_specs()
+        return camera_sensor_specs(self._loop.camera_profile)+self._loop.navigation.sensor_specs()
 
     def run_step(self, input_data, timestamp):
         status, (steer, throttle, brake) = self._loop.step(input_data, GameTime.get_frame(), timestamp)
@@ -73,8 +73,9 @@ class MVBench2DriveAgent(AutonomousAgent):
 
 class SensorControlLoop:
     def __init__(self, navigation, supervisor, *, startup_budget_s, frame_budget_s,
-                 allow_steering, clock=monotonic):
+                 allow_steering, clock=monotonic, camera_profile='stock'):
         self.navigation = navigation
+        self.camera_profile=camera_profile
         self._supervisor = supervisor
         self._startup_budget = startup_budget_s
         self._frame_budget = frame_budget_s
@@ -181,7 +182,13 @@ def _load_loop(config_path, session):
         raise ValueError('Only an explicit timed mode may use a same-frame wait')
     if mode=='forward' and (frame>1. or slow>6.):
         raise ValueError('Forward mode needs a bounded frame deadline (up to 1s) and forecast age (up to 6s)')
-    args.extend(('--slow-mode', mode))
+    camera_profile=config.get('camera_profile','stock')
+    restart=config.get('stereo_restart',False)
+    if camera_profile not in CAMERA_PROFILES or type(restart) is not bool or (restart and not same_frame_wait):
+        raise ValueError('Stereo restart requires an explicit camera profile and synchronous wait')
+    args.extend(('--slow-mode',mode,'--camera-profile',camera_profile))
+    if restart:
+        args.append('--stereo-restart')
     if same_frame_wait:
         args.extend(('--same-frame-wait-s', str(same_frame_wait), '--paused-simulator'))
     search_path = (project / 'src', worker.parent)
@@ -193,7 +200,7 @@ def _load_loop(config_path, session):
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, search_path)), PYTHONDONTWRITEBYTECODE='1')
     supervisor = FrameSupervisor(args, allow_steering=steering is not None, cwd=str(project), env=env)
     return SensorControlLoop(navigation, supervisor, startup_budget_s=startup,
-                             frame_budget_s=frame, allow_steering=steering is not None)
+                             frame_budget_s=frame, allow_steering=steering is not None,camera_profile=camera_profile)
 
 
 def _finite_real(value):

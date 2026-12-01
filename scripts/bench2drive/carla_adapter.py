@@ -12,7 +12,7 @@ from PIL import Image
 
 from carla_steering import SimulatorSteeringProfile, request_steering
 from carla_wire import (
-    CAMERA_MOUNTS, CAMERA_NAMES, CAMERA_SHAPE, FOV_DEG, HEIGHT, WIDTH,
+    CAMERA_NAMES, CAMERA_SHAPE, HEIGHT, WIDTH, camera_geometry,
     ControlReply, FrameStamp, RawObservation, matches_fixed_tick_grid, stop_reply,
 )
 from hybrid_drive.contracts._validation import finite_real
@@ -79,11 +79,11 @@ class BoundDecision:
 class SensorHistory:
     """One physical simulator session; 20 Hz clock frame increments and 0.5 s pairs."""
 
-    def __init__(self, *, session: str, rear_axle_in_actor_ue_m, pinhole_verified: bool):
+    def __init__(self, *, session: str, rear_axle_in_actor_ue_m, pinhole_verified: bool, camera_profile: str="stock"):
         if pinhole_verified is not True:
             raise ValueError("Confirm a pinhole/rectified RGB profile before exposing its nominal calibration")
         self._session = FrameStamp(session, 0, 0).session
-        self._rig_id, self._rig = _build_rig(rear_axle_in_actor_ue_m)
+        self._rig_id, self._rig = _build_rig(rear_axle_in_actor_ue_m,camera_profile)
         self._first = None
         self._last_frame = None
         self._by_frame = {}
@@ -230,21 +230,25 @@ def _snapshot_pair(packet, rig, rig_id):
     return SensorObservation(stamp, packet.sha256, high_snapshot, low_snapshot)
 
 
-def _build_rig(rear_axle_in_actor_ue_m):
+def _build_rig(rear_axle_in_actor_ue_m,profile="stock"):
     rear_from_actor = np.eye(4)
     rear_offset = matrix(rear_axle_in_actor_ue_m, (3,), "rear axle in actor frame")
     if np.any(np.abs(rear_offset) > 3.):
         raise ValueError("Rear-axle rig offset outside the declared passenger vehicle scope")
     rear_from_actor[:3, 3] = -rear_offset
-    focal = WIDTH / (2. * tan(radians(FOV_DEG) / 2.))
-    k = ((focal, 0., WIDTH / 2.), (0., focal, HEIGHT / 2.), (0., 0., 1.))
+    layout=camera_geometry(profile)
     result = []
-    for name, (x, y, z, yaw) in zip(CAMERA_NAMES, CAMERA_MOUNTS, strict=True):
-        rear_from_camera = rear_from_actor @ _ue_transform((x, y, z, 0., 0., yaw))
+    for name, (x,y,z,yaw,pitch,fov) in zip(CAMERA_NAMES,layout,strict=True):
+        focal=WIDTH/(2.*tan(radians(fov)/2.))
+        k=((focal,0.,WIDTH/2.),(0.,focal,HEIGHT/2.),(0.,0.,1.))
+        rear_from_camera = rear_from_actor @ _ue_transform((x,y,z,0.,pitch,yaw))
         e2c = _O @ invert_pose(rear_from_camera) @ _S
         result.append(CameraCalibration(name, WIDTH, HEIGHT, k, e2c))
-    rig_key = sha256(rear_offset.astype(">f8").tobytes()).hexdigest()[:16]
-    return f"carla-0915-b2d-six-{rig_key}", tuple(result)
+    identity=rear_offset.astype(">f8").tobytes()
+    if profile!="stock":
+        identity+=profile.encode("ascii")+np.asarray(layout,dtype=">f8").tobytes()
+    rig_key=sha256(identity).hexdigest()[:16]
+    return f"carla-0915-b2d-six-{rig_key}",tuple(result)
 
 
 def _ue_transform(pose_xyz_rpy):

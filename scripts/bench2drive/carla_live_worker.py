@@ -11,7 +11,7 @@ from re import fullmatch
 import sys
 from time import monotonic, sleep
 
-from carla_wire import RawObservation, lease_reply, read_observation, stop_reply, write_reply
+from carla_wire import CAMERA_PROFILES, RawObservation, lease_reply, read_observation, stop_reply, write_reply
 
 
 _IDENTIFIER = r'[A-Za-z_][A-Za-z0-9_]*'
@@ -55,7 +55,8 @@ class BenchFrameWorker:
 
     def __init__(self, backend, *, session, rear_axle_in_actor_ue_m, pinhole_verified,
                  limits, reply_budget_s, slow_budget_s, same_frame_wait_s=0.,
-                 paused_simulator=False, steering_profile=None, slow_mode='timed'):
+                 paused_simulator=False, steering_profile=None, slow_mode='timed',
+                 camera_profile='stock', stereo_restart=False):
         from carla_adapter import SensorHistory
         from carla_steering import SimulatorSteeringProfile
         from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
@@ -77,6 +78,9 @@ class BenchFrameWorker:
             raise ValueError('Waiting for Slow requires explicitly paused simulator time')
         if self._wait>min(self._reply_budget,self._slow_budget):
             raise ValueError('Same-frame wait is limited by the local frame and Slow budgets')
+        if (type(stereo_restart) is not bool
+                or (stereo_restart and (slow_mode!='timed' or not self._wait))):
+            raise ValueError('Stereo restart requires a verified synchronous current-frame diagnostic')
         if slow_mode not in SLOW_MODES or (slow_mode!='timed' and (self._wait or paused_simulator)):
             raise ValueError('Only the timed mode may use same-frame waits')
         if slow_mode=='forward' and (self._reply_budget>_FORWARD_MAX_BUDGET or self._slow_budget>_FORWARD_MAX_AGE):
@@ -84,10 +88,11 @@ class BenchFrameWorker:
         self._limits, self._steering = limits, steering_profile
         self._mode, self._backend = slow_mode, _object_time(backend)
         self._history = SensorHistory(session=session,rear_axle_in_actor_ue_m=rear_axle_in_actor_ue_m,
-                                      pinhole_verified=pinhole_verified)
+                                      pinhole_verified=pinhole_verified,camera_profile=camera_profile)
         self._arbiter = SafetyArbiter(_LIMITS,_BRAKING)
         if slow_mode=='timed':
-            self._session = LiveObjectTimeSession(self._backend,slow_budget_s=self._slow_budget,clock=monotonic)
+            self._session = LiveObjectTimeSession(self._backend,slow_budget_s=self._slow_budget,clock=monotonic,
+                                                   stereo_restart=stereo_restart)
         elif slow_mode=='forward':
             # The parent promises no more than this total wall budget after
             # capture. Reserve all of it in addition to the useful lead.
@@ -151,6 +156,9 @@ class BenchFrameWorker:
 
             expires=None
             chosen_id=None
+            if selected.resume_status is not None:
+                summary['resume_status']=selected.resume_status
+                summary['resume_tiles']=selected.resume_tiles
             if selected.arbitration is None:
                 summary['no_plan_reason']=selected.no_plan_reason
                 if selected.no_plan_reason!='no_supported_path':
@@ -164,17 +172,27 @@ class BenchFrameWorker:
                 chosen_id=selected.arbitration.selection.candidate_id if reply.status=='candidate' else None
                 used=selected.arbitration.slow
                 summary['slow_disposition']=used.disposition.value
-                if used.used:
+                if selected.resume_status=='restart_certified':
+                    expires=selected.certificate_deadline_monotonic_s
+                    if expires is None:
+                        return stop('no_decision')
+                elif used.used:
                     expires=used.request.deadline_monotonic_s
 
             if expires is not None:
-                if fast is None or fast.arbitration is None:
-                    return stop('no_decision')
-                fallback=translate(fast)
-                fallback_id=fast.arbitration.selection.candidate_id if fallback.status=='candidate' else None
+                if selected.resume_status=='restart_certified':
+                    # The normal Fast candidate is not an authorization to
+                    # initiate motion from rest.
+                    fallback,fallback_id,fallback_slow=stop('no_decision'),None,'not_applied'
+                else:
+                    if fast is None or fast.arbitration is None:
+                        return stop('no_decision')
+                    fallback=translate(fast)
+                    fallback_id=fast.arbitration.selection.candidate_id if fallback.status=='candidate' else None
+                    fallback_slow=fast.arbitration.slow.disposition.value
                 if monotonic()>=expires:
                     summary['retired_slow']='expired_before_worker_reply'
-                    summary['slow_disposition']=fast.arbitration.slow.disposition.value
+                    summary['slow_disposition']=fallback_slow
                     chosen_id,reply=fallback_id,fallback
                 else:
                     reply=lease_reply(reply,fallback,expires_s=expires,allow_steering=self._steering is not None)
@@ -224,7 +242,8 @@ class BenchFrameWorker:
     def _current_decision(self, instant, sim_s, deadline):
         from hybrid_drive.safety.arbiter import SlowDisposition
 
-        if not self._wait or instant.arbitration is None or instant.worker_status!='pending':
+        if (not self._wait or instant.worker_status!='pending'
+                or (instant.arbitration is None and instant.resume_status!='stereo_supported_await_independent')):
             return instant
         reserve = min(.005,self._reply_budget/10.)  # Leave a time slice for validating a Fast fallback.
         until = min(deadline-reserve,monotonic()+self._wait)
@@ -236,6 +255,10 @@ class BenchFrameWorker:
                 return None  # The observed epoch is no longer executable, not even its Fast plan.
             if monotonic()>=until:
                 break
+            if checked.resume_status=='restart_certified':
+                return checked
+            if instant.resume_status is not None and checked.worker_status!='pending':
+                return checked
             if checked.no_plan_reason=='no_supported_path':
                 return checked  # Produced by LiveObjectTimeSession only for a validated current certificate.
             if checked.arbitration is not None and checked.arbitration.slow.disposition is SlowDisposition.APPLIED:
@@ -303,6 +326,8 @@ def main(argv=None):
     parser.add_argument('--same-frame-wait-s',type=float,default=0.)
     parser.add_argument('--paused-simulator',action='store_true')
     parser.add_argument('--slow-mode',choices=SLOW_MODES,default='timed')
+    parser.add_argument('--camera-profile',choices=CAMERA_PROFILES,default='stock')
+    parser.add_argument('--stereo-restart',action='store_true')
     parser.add_argument('--trace-frames',action='store_true')
     parser.add_argument('--steering-calibration',nargs=4,type=float,metavar=('WHEELBASE_M','MAX_RAD','MIN_MPS','MAX_MPS'))
     args = parser.parse_args(argv)
@@ -318,7 +343,8 @@ def main(argv=None):
                 rear_axle_in_actor_ue_m=tuple(args.rear_axle_in_actor_ue_m),pinhole_verified=args.pinhole_verified,
                 limits=limits,reply_budget_s=args.reply_budget_s,slow_budget_s=args.slow_budget_s,
                 same_frame_wait_s=args.same_frame_wait_s,paused_simulator=args.paused_simulator,
-                steering_profile=steering,slow_mode=args.slow_mode) as worker:
+                steering_profile=steering,slow_mode=args.slow_mode,
+                camera_profile=args.camera_profile,stereo_restart=args.stereo_restart) as worker:
             serve(sys.stdin.buffer,sink,worker,trace_frames=args.trace_frames)
 
 

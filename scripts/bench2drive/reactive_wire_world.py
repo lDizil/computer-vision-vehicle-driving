@@ -7,6 +7,7 @@ NavFix only. Scene/contact truth stays in this evaluator process.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import sha256
 from math import cos, degrees, isfinite, pi, remainder, sin, tan
 from time import monotonic
@@ -19,7 +20,7 @@ from carla_frame_supervisor import FrameSupervisor
 from carla_steering import SimulatorSteeringProfile
 from carla_wire import (
     CAMERA_MOUNTS, CAMERA_NAMES, CAMERA_SHAPE, FRAME_PERIOD_US, FOV_DEG,
-    ControlReply, FrameStamp, NavFix, pack_sensors, resolve_reply,
+    ControlReply, FrameStamp, NavFix, camera_geometry, pack_sensors, resolve_reply,
 )
 from hybrid_drive.geometry.rigid import invert_pose
 
@@ -67,12 +68,13 @@ class _Vehicle:
 
 class ReactiveWireWorld:
     def __init__(self, scenario, *, session, rear_axle_in_actor_ue_m=REAR_AXLE_IN_ACTOR_UE_M,
-                 steering_calibration=None):
+                 steering_calibration=None, camera_profile="stock", textured_ground=False):
         if scenario not in SCENARIOS:
             raise ValueError(f"Unknown scene: {scenario!r}")
         self._session = FrameStamp(session, 0, 0).session
         self._scenario = scenario
-        _, self._rig = _build_rig(rear_axle_in_actor_ue_m)
+        _, self._rig = _build_rig(rear_axle_in_actor_ue_m,camera_profile)
+        self._textured_ground=textured_ground
         self._steering = SimulatorSteeringProfile(*steering_calibration) if steering_calibration is not None else None
         self._ego = _Vehicle()
         self._ticks = 0
@@ -113,7 +115,7 @@ class ReactiveWireWorld:
             objects = (*objects, *_pedestrian(self._pedestrian_y_m))
         camera_data = {}
         for cal in self._rig:
-            bgra = _raster(cal, ego_from_world @ _S, ground, objects)
+            bgra = _raster(cal,ego_from_world @ _S,ground,objects,textured_ground=self._textured_ground)
             camera_data[cal.name] = (stamp.frame, memoryview(bgra).cast("B", shape=CAMERA_SHAPE))
         self._current = pack_sensors(camera_data, session=stamp.session, frame=stamp.frame,
                                      game_time_s=stamp.sim_us / 1e6, navigation=nav)
@@ -192,7 +194,8 @@ class ReactiveWireWorld:
 
 def run_episode(scenario, *, session, worker_argv, worker_env=None, worker_cwd=None,
                 startup_budget_s=30., frame_budget_s=10., rear_axle_in_actor_ue_m=REAR_AXLE_IN_ACTOR_UE_M,
-                steering_calibration=None, on_capture=None, stderr_file=None):
+                steering_calibration=None, on_capture=None, stderr_file=None,
+                camera_profile="stock", textured_ground=False):
     """Run a fresh real FrameSupervisor with caller-owned worker argv, env and factory.
 
     on_capture, if supplied, is evaluator-only and receives each RawObservation
@@ -204,7 +207,8 @@ def run_episode(scenario, *, session, worker_argv, worker_env=None, worker_cwd=N
     axle = tuple(rear_axle_in_actor_ue_m)
     calibration = None if steering_calibration is None else tuple(steering_calibration)
     world = ReactiveWireWorld(scenario, session=session, rear_axle_in_actor_ue_m=axle,
-                              steering_calibration=calibration)
+                              steering_calibration=calibration,camera_profile=camera_profile,
+                              textured_ground=textured_ground)
     can_steer = calibration is not None
 
     def capture():
@@ -277,6 +281,9 @@ def run_episode(scenario, *, session, worker_argv, worker_env=None, worker_cwd=N
             "camera_mounts_actor_ue": CAMERA_MOUNTS,
             "camera_shape": CAMERA_SHAPE,
             "camera_fov_deg": FOV_DEG,
+            "camera_profile": camera_profile,
+            "camera_geometry": camera_geometry(camera_profile),
+            "textured_ground": textured_ground,
             "rear_axle_in_actor_ue_m": axle,
             "steering_calibration": calibration,
             "max_throttle_mps2": MAX_THROTTLE_MPS2,
@@ -418,15 +425,18 @@ _STATIC_OBJECTS = (
 )
 
 
-def _raster(cal, ego_from_ue_world, ground, objects):
+def _raster(cal,ego_from_ue_world,ground,objects,*,textured_ground=False):
     im = Image.new("RGBA", (cal.width, cal.height), (138, 167, 187, 255))
     draw = ImageDraw.Draw(im)
     draw.rectangle((0, cal.height // 2, cal.width, cal.height), fill=(113, 120, 103, 255))
     transform = cal.ego_to_camera @ ego_from_ue_world
-    for vertices, rgb in ground:
-        projected = _project(vertices, transform, cal)
+    for i,(vertices,rgb) in enumerate(ground):
+        projected=_project(vertices,transform,cal)
         if projected is not None:
-            draw.polygon(projected[1], fill=(*rgb, 255))
+            if i==0 and textured_ground:
+                _paste_asphalt(im,cal,transform,projected[1])
+            else:
+                draw.polygon(projected[1],fill=(*rgb,255))
     layers = []
     for vertices, rgb in objects:
         projected = _project(vertices, transform, cal)
@@ -435,6 +445,30 @@ def _raster(cal, ego_from_ue_world, ground, objects):
     for _, polygon, rgb in sorted(layers, key=lambda face: face[0], reverse=True):
         draw.polygon(polygon, fill=(*rgb, 255))
     return im.tobytes("raw", "BGRA")
+
+
+@lru_cache(maxsize=1)
+def _asphalt():
+    import cv2
+
+    # Static world-space grain, the same whether an actor is present or not.
+    rng=np.random.default_rng(20261201)
+    variation=rng.integers(-23,24,size=(200,3125),dtype=np.int16)
+    mixed=cv2.GaussianBlur(variation.astype(np.float32),(3,3),.52)
+    colour=np.round(np.array([63,66,68])[None,None,:]+mixed[:,:,None]).clip(0,255).astype(np.uint8)
+    return colour
+
+
+def _paste_asphalt(image,cal,transform,polygon):
+    import cv2
+
+    plane=np.array(((.04,0.,-45.),(0.,.04,-4.),(0.,0.,1.)))
+    pixel_from_texture=cal.intrinsic@transform[:3,[0,1,3]]@plane
+    texture=cv2.warpPerspective(_asphalt(),pixel_from_texture,(cal.width,cal.height),
+                                borderMode=cv2.BORDER_CONSTANT,borderValue=(63,66,68))
+    mask=Image.new("L",image.size,0)
+    ImageDraw.Draw(mask).polygon(polygon,fill=255)
+    image.paste(Image.fromarray(texture).convert("RGBA"),mask=mask)
 
 
 def _project(vertices, transform, cal):

@@ -34,6 +34,8 @@ class FastSceneResult:
     scene: FastScene
     base: ForecastProposals
     paired_road: PairwiseRoadRanking
+    current_road: RoadEvidence | None = None
+    onroad_probability: float | None = None
 
 
 class FrozenSceneFast:
@@ -70,7 +72,9 @@ class FrozenSceneFast:
             road.drivable,road.known,road.grid,offroad_threshold=self.road_threshold-ROAD_MARGIN,
             onroad_threshold=self.road_threshold+ROAD_MARGIN,
         )
-        return FastSceneResult(scene,base,rank)
+        fresh=(RoadEvidence(self.grid,p[0],p[1],current_support.cpu().numpy())
+               if snapshot.motion is not None else None)
+        return FastSceneResult(scene,base,rank,fresh,self.road_threshold+ROAD_MARGIN)
 
 
 def _head_input(value):

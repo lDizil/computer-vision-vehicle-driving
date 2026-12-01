@@ -93,7 +93,7 @@ def extend_scene(original: FastSceneResult, turn: TurnObservation, road_threshol
     base = replace(original.base,plan=ordered_plan,diagnostics=diagnostics,
                    all_candidates_overlap=all(d.first_overlap_s is not None for d in diagnostics),
                    forecast_hash=sha256((original.base.forecast_hash+ordered_plan.candidates_hash).encode()).hexdigest())
-    return FastSceneResult(scene,base,rank)
+    return replace(original,scene=scene,base=base,paired_road=rank)
 
 
 def _arc(candidate,turn):

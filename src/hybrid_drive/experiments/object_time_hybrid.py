@@ -14,6 +14,7 @@ from hybrid_drive.contracts.slow import SlowRequest
 from hybrid_drive.experiments.anchor_visibility import unresolved_anchor_boxes
 from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS, _decision, CandidateEvidence, replay_plan
 from hybrid_drive.experiments.live_hybrid import OutOfPlanningEnvelope, _same_capture
+from hybrid_drive.experiments.stop_resume import predicted_strip_clear
 from hybrid_drive.fast.metric_bev import observed_planning_motion
 from hybrid_drive.fast.scene_fast_runtime import FastSceneResult
 from hybrid_drive.fast.scene_payload import FastScene
@@ -62,6 +63,8 @@ class _ScoredObservation:
     unlocalized_shared: frozenset[str]
     unlocalized_independent: frozenset[str]
     sources: dict
+    independent_actors: tuple
+    independent_rejections: dict | None
 
     def ground(self,request,eligible,offered):
         return ground_timed_alternatives(request,eligible,offered,self.shared,self.independent,self.visible,self.road_edges,
@@ -119,11 +122,39 @@ class ObjectTimeHybrid:
 
     def inspect(self,prepared: PreparedObjectTime, independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]],
                 request: SlowRequest) -> TimedVetoAudit:
-        """Return a bound reply; this worker never chooses a live action."""
-        if request.plan.candidates_hash!=prepared.plan.candidates_hash or request.model_version!=TIMED_MODEL_VERSION:
+        """Return a bound descriptive audit; this worker never chooses a live action."""
+        observation=self._inspect_observation(prepared,independent_pair,request)
+        return self._timed_audit(prepared,request,observation)
+
+    def inspect_resume(self,ready,independent_pair,request,nomination):
+        """One independently processed current pair, shared with the normal Veto."""
+        before,now=independent_pair()
+        if (nomination.snapshot_sha256,nomination.rgb_sha256,nomination.plan_sha256)!=(
+                ready.current.content_sha256,now.content_sha256,ready.plan.candidates_hash):
+            raise ValueError('Restart proposal does not match the current captures and plan')
+        e=self._inspect_observation(ready,lambda:(before,now),request)
+        audit=self._timed_audit(ready,request,e)
+        if e.sources['independent_status']!='pair_observed' or not e.independent_actors or not e.visible:
+            return audit,'independent_observation_unavailable'
+        # The pinned observer aggregates unresolved detections by reason,
+        # without their locations. A far matched track is not proof that
+        # these unresolved detections are outside the swept corridor.
+        if (not isinstance(e.independent_rejections,dict)
+                or any(type(n) is not int or n!=0 for n in e.independent_rejections.values())):
+            return audit,'unlocalized_independent_detections'
+        candidate,=tuple(c for c in ready.plan.candidates if c.candidate_id==nomination.candidate_id)
+        if not predicted_strip_clear(candidate,e.independent_actors):
+            return audit,'independent_forecast_conflicts'
+        return audit,'independent_checked'
+
+    def _inspect_observation(self,ready,independent_pair,request):
+        if request.plan.candidates_hash!=ready.plan.candidates_hash or request.model_version!=TIMED_MODEL_VERSION:
             raise ValueError('Inspect only the actual requested prepared plan')
-        e = self._observe_prepared(prepared,independent_pair)
-        plan,motion = prepared.plan,prepared.motion
+        return self._observe_prepared(ready,independent_pair)
+
+    @staticmethod
+    def _timed_audit(ready,request,e):
+        plan,motion = ready.plan,ready.motion
         eligible = tuple(c.candidate_id for c in plan.candidates if check_kinematics(c.trajectory,motion,_LIMITS).within_limits)
         _,offered = _rank_contexts(eligible,e.shared_evidence,e.independent_margins)
         return e.ground(request,eligible,offered)
@@ -180,7 +211,7 @@ class ObjectTimeHybrid:
         if prelabel_observer is not None:
             sources['prelabel_observation']=flag
         return _ScoredObservation(evidence,alternate,shared,independent,visible,roads,agreement,
-                                  frozenset(unsure_shared),frozenset(unsure_peer),sources)
+                                  frozenset(unsure_shared),frozenset(unsure_peer),sources,tuple(actors),observer.get('rejections'))
 
     def _scores(self, features, scene, paths):
         logits, = self.risk([RiskRequest(features,scene,paths)],self.language)

@@ -38,11 +38,26 @@ _STATUS = frozenset(("candidate", "no_decision", "stale_frame", "stale_plan", "d
 _STOP = (0., 0., 1.)
 
 
-def camera_sensor_specs():
+CAMERA_PROFILES = ("stock", "near_stereo")
+
+
+def camera_geometry(profile="stock"):
+    if profile not in CAMERA_PROFILES:
+        raise ValueError("Unknown six-camera mounting profile")
+    geometry=[]
+    for i,(x,y,z,yaw) in enumerate(CAMERA_MOUNTS):
+        if profile=="near_stereo" and i in (1,2):
+            geometry.append((x,y,z,(-28. if i==1 else 28.),-19.,140.))
+        else:
+            geometry.append((x,y,z,yaw,0.,FOV_DEG))
+    return tuple(geometry)
+
+
+def camera_sensor_specs(profile="stock"):
     return [
-        dict(type="sensor.camera.rgb", id=name, width=WIDTH, height=HEIGHT, fov=FOV_DEG,
-             x=x, y=y, z=z, yaw=yaw, pitch=0., roll=0.)
-        for name, (x, y, z, yaw) in zip(CAMERA_NAMES, CAMERA_MOUNTS)
+        dict(type="sensor.camera.rgb", id=name, width=WIDTH, height=HEIGHT, fov=fov,
+             x=x, y=y, z=z, yaw=yaw, pitch=pitch, roll=0.)
+        for name, (x,y,z,yaw,pitch,fov) in zip(CAMERA_NAMES, camera_geometry(profile))
     ]
 
 

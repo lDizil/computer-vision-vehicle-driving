@@ -40,7 +40,7 @@ class Worker:
             Candidate('maintain',Trajectory([[x,0.,0.] for x in (3.,6.,9.,12.,15.)],.5)),
             Candidate('brake',Trajectory([[x,0.,0.] for x in (2.625,4.5,5.625,6.,6.)],.5)),
         ))
-        return SimpleNamespace(plan=plan,motion=EgoMotion(6.,0.,0.,0.))
+        return SimpleNamespace(plan=plan,current=current,motion=EgoMotion(6.,0.,0.,0.))
 
     def inspect(self,prepared,captured,request):
         self.requests.append(request)
