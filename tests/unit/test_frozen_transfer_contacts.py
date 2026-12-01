@@ -2,7 +2,7 @@ from copy import deepcopy
 from unittest import TestCase
 
 from hybrid_drive.experiments.box_motion_data import CAMERAS
-from hybrid_drive.experiments.frozen_transfer_contacts import measure_recording
+from hybrid_drive.experiments.frozen_transfer_contacts import measure_recorded_geometry, measure_recording
 
 
 TOKEN = "3" * 16
@@ -195,3 +195,25 @@ class TransferContactTests(TestCase):
         self.assertEqual(result["window_status"], "out_of_envelope")
         self.assertEqual(result["candidate_pairs"], 0)
         self.assertEqual(result["pairs"], [])
+
+
+class LiveGeometryContactTests(TestCase):
+    def test_actual_pose_scoring_needs_no_old_slow_margins_and_matches_legacy_contact(self):
+        frames = _frames()
+        _track(frames[2], VEHICLE, "vehicle", (6., 0., .7), (4., 1.6, 1.6))
+        selection, prediction = _identity()
+        full = _measure(frames, selection, prediction)
+        geometry = {**prediction, "candidates": [
+            {k: c[k] for k in ("candidate_id", "dt_s", "poses")} for c in prediction["candidates"]
+        ]}
+        measured = measure_recorded_geometry(frames, selection, geometry)
+        self.assertEqual(measured["candidates"], full["candidates"])
+        self.assertEqual(measured["candidates"][0]["vehicle_contact_steps_s"], [1.])
+        self.assertEqual(measured["pairs"], [])
+
+    def test_missing_future_stays_unknown_with_exact_geometry_input(self):
+        selection, prediction = _identity()
+        result = measure_recorded_geometry(_frames()[:1], selection, prediction)
+        self.assertEqual(result["window_status"], "missing_future_samples")
+        self.assertNotIn("candidates", result)
+        self.assertEqual(result["candidate_count"], 2)

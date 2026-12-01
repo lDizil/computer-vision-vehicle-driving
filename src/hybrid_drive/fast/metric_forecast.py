@@ -119,11 +119,12 @@ def _masked_l1(prediction, target, mask):
 
 @torch.no_grad()
 def decode_boxes(output, visible: Tensor, grid: BevGrid, *, threshold: float,
-                 max_objects: int = 24) -> tuple[DecodedBox, ...]:
+                 max_objects: int = 24, log_size_floor: float = -1.5) -> tuple[DecodedBox, ...]:
     logits, prediction = output
     if (logits.shape != (1, grid.rows, grid.cols) or prediction.shape != (1, 10, grid.rows, grid.cols)
             or visible.shape != (grid.rows, grid.cols) or visible.dtype != torch.bool
-            or not isfinite(threshold) or not 0 <= threshold <= 1 or not 1 <= max_objects <= 100):
+            or not isfinite(threshold) or not 0 <= threshold <= 1 or not 1 <= max_objects <= 100
+            or not isfinite(log_size_floor) or not -3. <= log_size_floor <= -1.5):
         raise ValueError("Invalid decode grid or limits")
     if not torch.isfinite(logits).all() or not torch.isfinite(prediction).all():
         raise ValueError("Nonfinite model output")
@@ -138,7 +139,7 @@ def decode_boxes(output, visible: Tensor, grid: BevGrid, *, threshold: float,
         center = (x+float(np.clip(reg[0], -.5, .5))*grid.step_m,
                   y+float(np.clip(reg[1], -.5, .5))*grid.step_m,
                   float(np.clip(reg[2], -2, 2))*3)
-        size = tuple(float(v) for v in np.exp(np.clip(reg[3:6], -1.5, 1.5))*_SIZE_PRIOR)
+        size = tuple(float(v) for v in np.exp(np.clip(reg[3:6], log_size_floor, 1.5))*_SIZE_PRIOR)
         velocity = tuple(float(v) for v in np.clip(reg[8:10]*_MOTION_SCALE, -20, 20))
         decoded.append(DecodedBox(f"cell-{row}-{col}", center, size, atan2(reg[6], reg[7]),
                                   velocity, float(scores[row, col])))
