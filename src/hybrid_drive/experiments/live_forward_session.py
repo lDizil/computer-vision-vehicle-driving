@@ -1,0 +1,145 @@
+"""One distant Slow query in flight, with independent per-capture Fast decisions."""
+
+from collections.abc import Callable
+from concurrent.futures import Future,ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from time import monotonic
+
+from hybrid_drive.contracts._validation import finite_real, identifier
+from hybrid_drive.contracts.planning import CandidateSet
+from hybrid_drive.contracts.sensors import CameraSnapshot
+from hybrid_drive.experiments.forward_advisory import AdviceReview,PublishedForecast,review_forecast
+from hybrid_drive.experiments.forward_risk import ForecastComputation,ForwardRiskEstimator
+from hybrid_drive.experiments.hybrid_replay import _BRAKING,_LIMITS
+from hybrid_drive.experiments.live_hybrid import OutOfPlanningEnvelope
+from hybrid_drive.experiments.object_time_hybrid import ObjectTimeHybrid,PreparedObjectTime
+from hybrid_drive.safety.arbiter import ArbitrationDecision,SafetyArbiter
+
+
+@dataclass(frozen=True)
+class ForwardFrameDecision:
+    plan: CandidateSet | None
+    arbitration: ArbitrationDecision | None
+    advisory: AdviceReview | None
+    last_worker_status: str
+    worker_busy: bool
+
+
+@dataclass(frozen=True)
+class _Flight:
+    work: Future
+    source: PreparedObjectTime
+    submitted_at: float
+    independent_capture_sha256: str
+    revoked: bool = False
+
+
+class LiveForwardSession:
+    """No result from this worker can be executed as the old plan's answer.
+
+    The caller owns a single recording or simulator epoch. Both resolutions
+    must derive from the same raw observations, just as in live_timed_session.
+    Fast computation is synchronous; it never joins a running Slow worker.
+    """
+
+    def __init__(self,model: ObjectTimeHybrid,*,epoch_id: str,max_wall_age_s: float=6.,
+                 clock: Callable[[],float]=monotonic):
+        age=finite_real(max_wall_age_s,'maximum forecast age')
+        if age<=0.:
+            raise ValueError('A positive forecast deadline is required')
+        self._model=model
+        self._epoch=identifier(epoch_id,'capture epoch')
+        self._estimator=ForwardRiskEstimator(model)
+        self._age=age
+        self._clock=clock
+        self._arbiter=SafetyArbiter(_LIMITS,_BRAKING)
+        self._worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='mv-forward')
+        self._flight: _Flight|None=None
+        self._publication: PublishedForecast|None=None
+        self._capture: CameraSnapshot|None=None
+        self._status='not_requested'
+        self._closed=False
+
+    def advance(self,previous,current,previous_high,current_high,*,epoch_id: str) -> ForwardFrameDecision:
+        if self._closed:
+            raise RuntimeError('The forward session is closed')
+        if epoch_id!=self._epoch:
+            self._revoke_advice()
+            raise ValueError('A forward session cannot mix capture epochs')
+        if self._capture is not None and (current.rig_id!=self._capture.rig_id
+                or current.ref_time_us<=self._capture.ref_time_us or current.snapshot_id==self._capture.snapshot_id):
+            self._revoke_advice()
+            raise ValueError('A forward session only accepts newer frames of the same rig')
+        self._capture=current
+        ingress=finite_real(self._clock(),'frame ingress time')
+        try:
+            ready=self._model.prepare_fast(previous,current)
+        except OutOfPlanningEnvelope:
+            self._revoke_advice()
+            return ForwardFrameDecision(None,None,None,'outside_fast_envelope',self._flight is not None)
+        except Exception:
+            self._revoke_advice()
+            raise
+        if (ready.current.content_sha256!=current.content_sha256
+                or (ready.plan.snapshot_id,ready.plan.t_ref_s)!=(current.snapshot_id,current.ref_time_us/1e6)):
+            self._revoke_advice()
+            raise ValueError('Fast provided a plan for another frame')
+        self._take_finished()
+        now=self._clock()
+        check=None
+        if self._publication is not None:
+            check=review_forecast(ready,self._publication,epoch_id=self._epoch,clock=self._clock,max_wall_age_s=self._age)
+            if check.disposition in ('expired_wall_age','risk_window_too_late','invalid_forecast_clock','expired_during_arbitration'):
+                self._publication=None
+        result=(check.arbitration if check is not None else
+                self._arbiter.decide(ready.plan,ready.motion,now_monotonic_s=now,now_sim_s=ready.plan.t_ref_s))
+        if self._flight is None and self._publication is None:
+            work=self._worker.submit(self._inspect,ready,previous_high,current_high)
+            self._flight=_Flight(work,ready,ingress,current_high.content_sha256)
+        return ForwardFrameDecision(ready.plan,result,check,self._status,self._flight is not None)
+
+    def close(self):
+        if not self._closed:
+            self._closed=True
+            self._publication=self._flight=None
+            self._worker.shutdown(wait=False,cancel_futures=True)
+
+    def _revoke_advice(self):
+        self._publication=None
+        if self._flight is not None:
+            self._flight=replace(self._flight,revoked=True)
+
+    def _inspect(self,source,previous,current):
+        computed=self._estimator.inspect(source,previous,current)
+        return computed,self._clock()
+
+    def _take_finished(self):
+        flight=self._flight
+        if flight is None or not flight.work.done():
+            return
+        self._flight=None
+        if flight.revoked:
+            self._status='revoked_capture'
+            return
+        try:
+            result,received=flight.work.result()
+            if not isinstance(result,ForecastComputation):
+                raise TypeError('Expected a typed forecast computation')
+            event=result.event
+            received=finite_real(received,'forecast receipt')
+            if not flight.submitted_at<=received<=flight.submitted_at+self._age:
+                self._status='worker_expired'
+                return
+            self._status=result.disposition
+            if event is None:
+                return
+            ready=flight.source
+            if ((event.source_plan_sha256,event.source_capture_sha256,event.source_t_s,event.rig_id,
+                 event.independent_capture_sha256)!=
+                    (ready.plan.candidates_hash,ready.current.content_sha256,ready.plan.t_ref_s,ready.current.rig_id,
+                     flight.independent_capture_sha256)):
+                self._status='wrong_forecast_anchor'
+                return
+            self._publication=PublishedForecast(event,self._epoch,flight.submitted_at,received)
+        except Exception:
+            self._status='worker_error'
