@@ -35,3 +35,5 @@ PYTHONPATH=src:scripts/bench2drive python -m pytest -q -p no:cacheprovider \
 ```
 
 CARLA в этом опыте не запускался. [Адаптер evaluator](bench2drive-interface.md) не подменяет замкнутый физический прогон.
+
+На новых двух группах выполнен [слепой парный прогон 66 окон](hybrid-fresh66.md).
