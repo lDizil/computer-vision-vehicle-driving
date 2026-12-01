@@ -85,7 +85,7 @@ class ScriptedModel:
                             (Candidate("maintain", trajectory(speed, 0.)), Candidate("brake", trajectory(speed, 3.))))
         actor = crossing_actor(current, "current-track")
         scene = FastScene(current.snapshot_id, current.content_sha256, current.ref_time_us, (actor,), plan, ROAD)
-        reports = {c.candidate_id: SimpleNamespace(offroad_samples=0, first_offroad_s=None) for c in plan.candidates}
+        reports = {c.candidate_id: SimpleNamespace(offroad_samples=0, unknown_samples=0, first_offroad_s=None) for c in plan.candidates}
         features = SimpleNamespace(feature_maps=torch.zeros(1))
         output = SimpleNamespace(scene=scene, paired_road=SimpleNamespace(comparisons=(), assessments=reports))
         return PreparedObjectTime(previous, current, features, features.feature_maps._version, output, plan, current.motion)
@@ -300,3 +300,148 @@ def test_delayed_forecast_changes_closed_loop_not_previous_frame():
     assert hybrid[8][1] < solo[8][1]
     assert [row[0] for row in solo if row[-1]] == [5., 5.5]
     assert not any(row[-1] for row in hybrid)
+
+
+def textured_crossing_frame(t, *, occluded=False, stationary=False):
+    """Render a moving textured silhouette; the sequence is synthetic, not a model score."""
+    import cv2
+
+    from hybrid_drive.experiments.camera_reobservation import _project
+
+    snap = shot(t, 3.5 * t)
+    center, velocity = ((23. - 3.5 * t, -1.85, .85), (0., 0.)) if stationary else (
+        (23. - 3.8 * t, -4. + .9 * t, .85), (-.3, .9))
+    actor = ForecastObject("live-pedestrian", center, (1.45, 1.15, 1.7), 0., velocity, .9)
+    view = snap.views[0]
+    h, w = view.calibration.height, view.calibration.width
+    px = np.array(_project(actor, view.calibration)) * np.array([w, h, w, h]) - .5
+    cols, rows = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    xm = (cols - px[0]) / (px[2] - px[0]) * 47.
+    ym = (rows - px[1]) / (px[3] - px[1]) * 47.
+    texture = np.random.default_rng(42).integers(50, 245, size=(8, 8), dtype=np.uint8)
+    pattern = cv2.resize(texture, (48, 48), interpolation=cv2.INTER_CUBIC)
+    gray = cv2.remap(pattern, xm.astype(np.float32), ym.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=42)
+    rgb = np.repeat(gray[:, :, None], 3, axis=2)
+    if occluded:
+        rgb[:] = 42
+    front = SurroundView(view.direction, view.calibration, rgb, capture_us=snap.ref_time_us)
+    return CameraSnapshot(snap.snapshot_id, snap.ref_time_us, snap.ego_to_world, snap.motion,
+                          (front, *snap.views[1:]), rig_id=snap.rig_id, max_skew_us=0), actor
+
+
+@pytest.fixture
+def visual_warning():
+    from hybrid_drive.experiments.camera_reobservation import bind_tracking_seed, localized_region
+    from hybrid_drive.experiments.forward_advisory import ForecastEvent, world_track
+
+    frames, actors = zip(*(textured_crossing_frame(i * .5) for i in range(8)), strict=True)
+    source = frames[0]
+    stale_velocity = replace(actors[0], velocity_xy=(0., .9))
+    pin = localized_region(stale_velocity, source)
+    assert pin is not None
+    prepared = ScriptedModel().prepare_fast(frames[-2], frames[-1])
+    ready = with_boxes(prepared, (actors[-1],))
+    event = ForecastEvent(source.ref_time_us / 1e6, source.content_sha256, source.content_sha256, "a" * 64,
+                          source.rig_id, bind_tracking_seed(pin, source, source), 14.75, 15.75, world_track(stale_velocity,source))
+    return ready, PublishedForecast(event, EPOCH, 0., 3.2), frames, actors[-1]
+
+
+def test_visual_track_repairs_old_motion_binding_not_the_latest_plan(visual_warning):
+    ready, pub, history, _ = visual_warning
+    baseline = check(ready, pub)
+    assert baseline.disposition == "current_track_missing_or_ambiguous"
+    result = review_forecast(ready, pub, epoch_id=EPOCH, clock=lambda: 3.5, camera_history=history)
+    assert result.camera.status == "confirmed", result.camera
+    assert result.camera.steps == 7
+    assert result.disposition == "applied_fresh_forecast"
+    assert result.arbitration.selection.candidate_id == "brake"
+    assert result.arbitration.slow.applied_result.candidates_hash == ready.plan.candidates_hash
+
+
+@pytest.mark.parametrize(("fault", "expected"), [
+    ("gap", "missing_or_foreign_exposure"),
+    ("foreign", "missing_source_or_history"),
+    ("occlusion", "flow_lost"),
+    ("neighbor", "competing_current_boxes"),
+    ("speed", "no_consistent_fresh_box"),
+    ("no_box", "no_consistent_fresh_box"),
+    ("unknown_road", "confirmed"),
+    ("unbound", "source_pixels_unbound"),
+    ("repeat", "repeated_or_incompatible_exposure"),
+    ("repeat_clock", "repeated_or_incompatible_exposure"),
+    ("offset_clock", "repeated_or_incompatible_exposure"),
+    ("frozen_patch", "no_local_image_motion"),
+])
+def test_camera_history_is_not_an_authority_on_its_own(visual_warning, fault, expected):
+    ready, pub, history, actor = visual_warning
+    if fault == "gap":
+        history = (*history[:3], *history[4:])
+    elif fault == "foreign":
+        history = history[1:]
+    elif fault == "occlusion":
+        history = (*history[:3], textured_crossing_frame(1.5, occluded=True)[0], *history[4:])
+    elif fault == "unbound":
+        pub = replace(pub,event=replace(pub.event,source_region=replace(pub.event.source_region,tracking_rgb_sha256=None)))
+    elif fault in ("repeat", "repeat_clock"):
+        base = history[3]
+        views = base.views
+        old = history[2].views[0]
+        front = SurroundView(views[0].direction, views[0].calibration,
+                             old.rgb if fault == "repeat" else views[0].rgb,
+                             capture_us=old.capture_us if fault == "repeat_clock" else views[0].capture_us)
+        replacement = CameraSnapshot(base.snapshot_id,base.ref_time_us,base.ego_to_world,base.motion,
+                                     (front,*views[1:]),rig_id=base.rig_id,max_skew_us=500_000)
+        history = (*history[:3],replacement,*history[4:])
+    elif fault == "offset_clock":
+        # The tuple references advance normally but the chosen camera itself
+        # is two seconds old. Caller-supplied max_skew cannot authorize it.
+        old_frames = []
+        for f in history:
+            v = f.views[0]
+            front = SurroundView(v.direction,v.calibration,v.rgb,capture_us=f.ref_time_us-2_000_000)
+            old_frames.append(CameraSnapshot(f.snapshot_id,f.ref_time_us,f.ego_to_world,f.motion,
+                              (front,*f.views[1:]),rig_id=f.rig_id,max_skew_us=2_000_000))
+        h0 = old_frames[0]
+        pub = replace(pub,event=replace(pub.event,source_capture_sha256=h0.content_sha256))
+        fresh_ready = ScriptedModel().prepare_fast(old_frames[-2],old_frames[-1])
+        ready, history = with_boxes(fresh_ready,(actor,)), tuple(old_frames)
+    elif fault == "frozen_patch":
+        source_view = history[0].views[0]
+        frozen = [history[0]]
+        for k, f in enumerate(history[1:],1):
+            rgb = source_view.rgb.copy()
+            rgb[0,0] = k
+            front = SurroundView(f.views[0].direction,f.views[0].calibration,rgb,capture_us=f.ref_time_us)
+            frozen.append(CameraSnapshot(f.snapshot_id,f.ref_time_us,f.ego_to_world,f.motion,(front,*f.views[1:]),
+                          rig_id=f.rig_id,max_skew_us=0))
+        fresh_ready = ScriptedModel().prepare_fast(frozen[-2],frozen[-1])
+        ready, history = with_boxes(fresh_ready,(actor,)), tuple(frozen)
+    elif fault == "unknown_road":
+        ready.forecast.paired_road.assessments["brake"].unknown_samples=1
+    elif fault == "neighbor":
+        ready = with_boxes(ready, (actor, replace(actor, object_id="similar-neighbor")))
+    elif fault == "speed":
+        ready = with_boxes(ready, (replace(actor, velocity_xy=(-40., .9)),))
+    elif fault == "no_box":
+        ready = with_boxes(ready, ())
+    result = review_forecast(ready, pub, epoch_id=EPOCH, clock=lambda: 3.5, camera_history=history)
+    assert result.camera.status == expected, result.camera
+    assert result.arbitration.selection.candidate_id == "maintain" and not result.arbitration.slow.used
+
+
+
+def test_camera_ego_motion_does_not_confirm_a_moving_object_from_static_pixels(visual_warning):
+    from hybrid_drive.experiments.camera_reobservation import bind_tracking_seed, localized_region
+    from hybrid_drive.experiments.forward_advisory import world_track
+
+    _, pub, _, _ = visual_warning
+    frames, actors = zip(*(textured_crossing_frame(i * .5, stationary=True) for i in range(8)), strict=True)
+    source = frames[0]
+    pin = bind_tracking_seed(localized_region(actors[0],source),source,source)
+    guessed = replace(actors[0],velocity_xy=(0., .5))
+    event = replace(pub.event,source_capture_sha256=source.content_sha256,source_region=pin,track=world_track(guessed,source))
+    fresh = ScriptedModel().prepare_fast(frames[-2],frames[-1])
+    ready = with_boxes(fresh,(replace(actors[-1],velocity_xy=(0., .4)),))
+    result = review_forecast(ready,replace(pub,event=event),epoch_id=EPOCH,clock=lambda:3.5,camera_history=frames)
+    assert result.camera.status == "stationary_projection_not_ruled_out", result.camera
+    assert result.arbitration.selection.candidate_id == "maintain"

@@ -10,13 +10,15 @@ import numpy as np
 from hybrid_drive.contracts._validation import finite_real, identifier
 from hybrid_drive.contracts.slow import RiskStatus, SlowRequest, SlowResult
 from hybrid_drive.experiments.anchor_visibility import unresolved_anchor_boxes
+from hybrid_drive.experiments.camera_reobservation import (
+    CameraReobservation, VisualSeed, localized_region, reobserve_actor,
+)
 from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
 from hybrid_drive.experiments.object_time_hybrid import PreparedObjectTime
 from hybrid_drive.fast.forecast_proposals import ForecastObject
 from hybrid_drive.geometry.rigid import invert_pose
-from hybrid_drive.neural.scene_bridge import _select_camera
 from hybrid_drive.safety.arbiter import ArbitrationDecision, SafetyArbiter
-from hybrid_drive.safety.physical_track_agreement import _metric_relationship, _roi_observation, _visible_height
+from hybrid_drive.safety.physical_track_agreement import _metric_relationship, _visible_height
 from hybrid_drive.safety.timed_contact import measure_timed_contacts
 
 
@@ -57,22 +59,26 @@ class ForecastEvent:
     independent_capture_sha256: str
     source_plan_sha256: str
     rig_id: str
-    source_roi_sha256: str
+    source_region: VisualSeed
     risk_start_s: float
     risk_end_s: float
     track: WorldTrack
 
     def __post_init__(self):
-        if (not self.rig_id or not isinstance(self.track,WorldTrack)
+        if (not self.rig_id or not isinstance(self.track,WorldTrack) or not isinstance(self.source_region,VisualSeed)
                 or any(not isinstance(value,str) or len(value)!=64 or any(c not in '0123456789abcdef' for c in value)
                        for value in (self.source_capture_sha256,self.independent_capture_sha256,
-                                     self.source_plan_sha256,self.source_roi_sha256))):
+                                     self.source_plan_sha256))):
             raise ValueError('Forecast events must retain captured provenance')
         start=finite_real(self.source_t_s,'forecast reference time')
         first=finite_real(self.risk_start_s,'forecast interval start')
         end=finite_real(self.risk_end_s,'forecast interval end')
         if not (0.<=start<first<=end<=start+6.):
             raise ValueError('Unbounded or noncausal forecast interval')
+
+    @property
+    def source_roi_sha256(self):
+        return self.source_region.rgb_sha256
 
 
 @dataclass(frozen=True)
@@ -94,6 +100,7 @@ class AdviceReview:
     arbitration: ArbitrationDecision
     remaining_lead_s: float | None = None
     matched_actor_id: str | None = None
+    camera: CameraReobservation | None = None
 
 
 def world_track(actor: ForecastObject,snapshot) -> WorldTrack:
@@ -105,19 +112,10 @@ def world_track(actor: ForecastObject,snapshot) -> WorldTrack:
                       atan2(direction[1],direction[0]),actor.confidence)
 
 
-def localized_observation(actor,snapshot):
-    selected=_select_camera(actor,tuple(v.calibration for v in snapshot.views))
-    if selected is None:
-        return None
-    i,roi=selected
-    if not (0.<roi[0]<roi[2]<1. and 0.<roi[1]<roi[3]<1.):
-        return None
-    return _roi_observation(snapshot.views[i].rgb,roi,roi)
-
-
 def review_forecast(
     ready: PreparedObjectTime, publication: PublishedForecast, *, epoch_id: str,
     clock: Callable[[], float] = monotonic, max_wall_age_s: float = 6., minimum_lead_s: float = .5,
+    camera_history: tuple = (),
 ) -> AdviceReview:
     """Re-observe the same actor and nominate only a newly justified candidate."""
     now=finite_real(clock(),'current monotonic time')
@@ -154,35 +152,46 @@ def review_forecast(
     valid=tuple(a.candidate_id for a in fast.selection.assessments if a.report.within_limits)
     if first is None or len(valid)<2:
         return AdviceReview('no_current_alternative',fast,lead)
+    if end-sim_s>plan.candidates[0].trajectory.times_s[-1]:
+        return AdviceReview('risk_window_outside_fresh_horizon',fast,lead)
     boxes=ready.forecast.scene.boxes
     assumed=_in_current_ego(event,ready.current,sim_s-source_t)
-    if assumed is None:
-        return AdviceReview('current_track_missing_or_ambiguous',fast,lead)
-    matches=tuple(a for a in boxes if _metric_relationship(a,assumed) is not None
+    matches=tuple(a for a in boxes if assumed is not None and _metric_relationship(a,assumed) is not None
                   and abs(sin(a.yaw-assumed.yaw))<=.5)
+    camera=None
+    if not matches and camera_history:
+        camera=reobserve_actor(event.source_region,event.source_capture_sha256,ready.current,
+                               event.track.size_wlh,camera_history,boxes)
+        matches=tuple(a for a in boxes if a.object_id==camera.actor_id)
     if len(matches)!=1:
-        return AdviceReview('current_track_missing_or_ambiguous',fast,lead)
+        return AdviceReview('current_track_missing_or_ambiguous',fast,lead,camera=camera)
     match,=matches
-    if not _visible_height(match) or localized_observation(match,ready.current) is None:
-        return AdviceReview('no_current_actor_pixels',fast,lead,match.object_id)
 
-    dx,dy,vx,vy,_,tolerance=_metric_relationship(match,assumed)
-    # Agreement now is not enough if the two histories imply different
-    # positions at the sampled event time.
+    def observed(disposition,action=fast):
+        return AdviceReview(disposition,action,lead,match.object_id,camera)
+
+    if not _visible_height(match) or localized_region(match,ready.current) is None:
+        return observed('no_current_actor_pixels')
+
     contacts=measure_timed_contacts(plan,boxes)
     pending=frozenset(unresolved_anchor_boxes(contacts,boxes,ready.current))
     if match.object_id in pending:
-        return AdviceReview('unlocalized_current_overlap',fast,lead,match.object_id)
+        return observed('unlocalized_current_overlap')
     actor_index=contacts.actor_ids.index(match.object_id)
     times=np.array(contacts.times_s)
-    if end-sim_s>times[-1]:
-        return AdviceReview('risk_window_outside_fresh_horizon',fast,lead,match.object_id)
     in_window=(times>=lead)&(times<=end-sim_s)
     original=contacts.gaps[contacts.candidate_ids.index(first),actor_index]
     risky=in_window & (original<=-CONTACT_MARGIN_M)
-    same_event=np.hypot(dx+vx*times,dy+vy*times)<=tolerance
-    if not (risky & same_event).any():
-        return AdviceReview('forecast_risk_not_confirmed_on_current_plan',fast,lead,match.object_id)
+    if camera is None:
+        # The metric-only path must agree not only now, but at the future event.
+        dx,dy,vx,vy,_,tolerance=_metric_relationship(match,assumed)
+        same_event=np.hypot(dx+vx*times,dy+vy*times)<=tolerance
+        confirmed=(risky & same_event).any()
+    else:
+        # Same pixels across the recorded exposures; use fresh measured geometry.
+        confirmed=risky.any()
+    if not confirmed:
+        return observed('forecast_risk_not_confirmed_on_current_plan')
     road=ready.forecast.paired_road
     road_vetoes={row.right_id if row.left_id==first else row.left_id
                  for row in road.comparisons if row.winner_id==first}
@@ -193,6 +202,7 @@ def review_forecast(
             continue
         road_first,road_alt=road.assessments[first],road.assessments[candidate_id]
         if (road_alt.offroad_samples>road_first.offroad_samples
+                or (camera is not None and road_alt.unknown_samples>road_first.unknown_samples)
                 or (road_alt.first_offroad_s is not None and
                     (road_first.first_offroad_s is None or road_alt.first_offroad_s<road_first.first_offroad_s))):
             continue
@@ -206,13 +216,13 @@ def review_forecast(
         if best_risk is None or risk<best_risk:
             best_risk,new_choice=risk,candidate_id
     if new_choice is None:
-        return AdviceReview('no_supported_fresh_change',fast,lead,match.object_id)
+        return observed('no_supported_fresh_change')
 
     checked_at=finite_real(clock(),'verified monotonic time')
     if checked_at<now:
-        return AdviceReview('invalid_forecast_clock',fast,lead,match.object_id)
+        return observed('invalid_forecast_clock')
     if checked_at-sent>=max_age:
-        return AdviceReview('expired_wall_age',fast,lead,match.object_id)
+        return observed('expired_wall_age')
 
     # Mint a local same-frame result *after* verifying geometry. The old
     # publication contains no candidate mask and cannot supply these fields.
@@ -225,11 +235,10 @@ def review_forecast(
                        received_at_monotonic_s=checked_at)
     finished_at=finite_real(clock(),'arbitration completed time')
     if finished_at<checked_at:
-        return AdviceReview('invalid_forecast_clock',fast,lead,match.object_id)
+        return observed('invalid_forecast_clock')
     if finished_at>=req.deadline_monotonic_s:
-        return AdviceReview('expired_during_arbitration',fast,lead,match.object_id)
-    return AdviceReview('applied_fresh_forecast' if applied.slow.used else 'rejected_fresh_nomination',
-                        applied,lead,match.object_id)
+        return observed('expired_during_arbitration')
+    return observed('applied_fresh_forecast' if applied.slow.used else 'rejected_fresh_nomination',applied)
 
 
 def _in_current_ego(event,snapshot,age_s):

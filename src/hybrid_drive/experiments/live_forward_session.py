@@ -1,5 +1,6 @@
 """One distant Slow query in flight, with independent per-capture Fast decisions."""
 
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future,ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -43,10 +44,12 @@ class LiveForwardSession:
     """
 
     def __init__(self,model: ObjectTimeHybrid,*,epoch_id: str,max_wall_age_s: float=6.,
-                 clock: Callable[[],float]=monotonic):
+                 clock: Callable[[],float]=monotonic,enable_camera_reobservation: bool=False):
         age=finite_real(max_wall_age_s,'maximum forecast age')
         if age<=0.:
             raise ValueError('A positive forecast deadline is required')
+        if type(enable_camera_reobservation) is not bool:
+            raise ValueError('Camera reobservation must be enabled explicitly')
         self._model=model
         self._epoch=identifier(epoch_id,'capture epoch')
         self._estimator=ForwardRiskEstimator(model)
@@ -59,6 +62,7 @@ class LiveForwardSession:
         self._capture: CameraSnapshot|None=None
         self._status='not_requested'
         self._closed=False
+        self._views=deque(maxlen=23) if enable_camera_reobservation else None
 
     def advance(self,previous,current,previous_high,current_high,*,epoch_id: str) -> ForwardFrameDecision:
         if self._closed:
@@ -84,16 +88,19 @@ class LiveForwardSession:
                 or (ready.plan.snapshot_id,ready.plan.t_ref_s)!=(current.snapshot_id,current.ref_time_us/1e6)):
             self._revoke_advice()
             raise ValueError('Fast provided a plan for another frame')
+        self._remember(current)
         self._take_finished()
         now=self._clock()
         check=None
         if self._publication is not None:
-            check=review_forecast(ready,self._publication,epoch_id=self._epoch,clock=self._clock,max_wall_age_s=self._age)
+            check=review_forecast(ready,self._publication,epoch_id=self._epoch,clock=self._clock,max_wall_age_s=self._age,
+                                  camera_history=self._observations(current))
             if check.disposition in ('expired_wall_age','risk_window_too_late','invalid_forecast_clock','expired_during_arbitration'):
                 self._publication=None
         result=(check.arbitration if check is not None else
                 self._arbiter.decide(ready.plan,ready.motion,now_monotonic_s=now,now_sim_s=ready.plan.t_ref_s))
         if self._flight is None and self._publication is None:
+            self._remember(current,force=True)
             work=self._worker.submit(self._inspect,ready,previous_high,current_high)
             self._flight=_Flight(work,ready,ingress,current_high.content_sha256)
         return ForwardFrameDecision(ready.plan,result,check,self._status,self._flight is not None)
@@ -101,11 +108,30 @@ class LiveForwardSession:
     def close(self):
         if not self._closed:
             self._closed=True
-            self._publication=self._flight=None
+            self._revoke_advice()
+            self._flight=None
             self._worker.shutdown(wait=False,cancel_futures=True)
+
+    def _observations(self,current):
+        if not self._views:
+            return ()
+        history=tuple(self._views)
+        return history if history[-1].content_sha256==current.content_sha256 else (*history,current)
+
+    def _remember(self,current,*,force=False):
+        if self._views is None or any(v.calibration.width*v.calibration.height>512_000 for v in current.views):
+            return
+        if not self._views:
+            self._views.append(current)
+            return
+        dt=current.ref_time_us-self._views[-1].ref_time_us
+        if dt>=250_000 or (force and dt>0):
+            self._views.append(current)
 
     def _revoke_advice(self):
         self._publication=None
+        if self._views is not None:
+            self._views.clear()
         if self._flight is not None:
             self._flight=replace(self._flight,revoked=True)
 

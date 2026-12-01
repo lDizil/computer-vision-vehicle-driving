@@ -9,8 +9,9 @@ import torch
 from hybrid_drive.contracts.planning import Candidate
 from hybrid_drive.contracts.trajectory import Trajectory
 from hybrid_drive.experiments.forward_advisory import (
-    CLEARANCE_MARGIN_M,CONTACT_MARGIN_M,ForecastEvent,localized_observation,world_track,
+    CLEARANCE_MARGIN_M,CONTACT_MARGIN_M,ForecastEvent,world_track,
 )
+from hybrid_drive.experiments.camera_reobservation import bind_tracking_seed, localized_region
 from hybrid_drive.experiments.hybrid_replay import _LIMITS
 from hybrid_drive.experiments.live_hybrid import _same_capture
 from hybrid_drive.neural.scene_bridge import _MAX_ACTORS
@@ -81,7 +82,7 @@ class ForwardRiskEstimator:
         relevant=contacts.actors_for_token_budget(_MAX_ACTORS)
         source={a.object_id:a for a in actors}
         used=tuple(source[k] for k in relevant)
-        pixels={a.object_id:pin for a in used if _visible_height(a) and (pin:=localized_observation(a,current_high)) is not None}
+        pixels={a.object_id:pin for a in used if _visible_height(a) and (pin:=localized_region(a,current_high)) is not None}
         if not pixels:
             return ForecastComputation('no_localized_actor')
         lead=eligible[0].candidate_id
@@ -125,9 +126,10 @@ class ForwardRiskEstimator:
             if margins[alternative]>=margins[lead]:
                 continue
             t=prepared.plan.t_ref_s
+            seed=bind_tracking_seed(pixels[name],current_high,prepared.current)
             event=ForecastEvent(
                 t,prepared.current.content_sha256,current_high.content_sha256,prepared.plan.candidates_hash,
-                prepared.current.rig_id,pixels[name],t+start-.25,t+end+.25,world_track(source[name],current_high),
+                prepared.current.rig_id,seed,t+start-.25,t+end+.25,world_track(source[name],current_high),
             )
             return ForecastComputation('issued',event,len(geometry),True)
         return ForecastComputation('slow_did_not_confirm_alternative',None,len(geometry),True)
