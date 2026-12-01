@@ -57,3 +57,5 @@ python -m pytest -q -p no:cacheprovider tests/unit/test_pace_visibility.py tests
 - Пин обследования двух диапазонов стерео: `3896563b6753554b9f8c6f0aca4f85a1c524432beec002cd20d44001e655f077`.
 
 [Следующая проверка: перепроверка боксов и оптика](hybrid-box-reobservation.md).
+
+[Повтор с заданием темпа и парными временными сдвигами](hybrid-pace-intent.md).

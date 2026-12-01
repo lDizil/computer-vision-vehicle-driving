@@ -106,6 +106,23 @@ class WorkerBundleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Duplicate field'):
             factory.read_manifest(self.manifest_path)
 
+    def test_pace_target_is_bounded_and_only_loaded_from_the_pinned_profile(self):
+        self.manifest['fast_pace_target_mps'] = 5.
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError,'source pinned'):
+            factory.read_manifest(self.manifest_path)
+        self.manifest['repository_sources'][factory.PACE_PATH]=self.put(self.repo/factory.PACE_PATH)
+        for value in (True, '5', 8.001, .3, None):
+            self.manifest['fast_pace_target_mps']=value
+            self.write_manifest()
+            with self.assertRaisesRegex(ValueError,'bounded'):
+                factory.read_manifest(self.manifest_path)
+        self.manifest['fast_pace_target_mps']=5.
+        self.write_manifest()
+        manifest,_=factory.read_manifest(self.manifest_path)
+        self.assertEqual(manifest['fast_pace_target_mps'],5.)
+        factory.verify_repository_sources(manifest)
+
     def test_pins_cannot_escape_repository_or_hide_modified_source(self):
         self.manifest['repository_sources']['src/hybrid_drive/../../secret'] = '0' * 64
         self.write_manifest()

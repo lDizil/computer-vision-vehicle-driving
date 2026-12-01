@@ -15,6 +15,7 @@ MANIFEST_ENV = "MV_NATIVE_WORKER_MANIFEST"
 MANIFEST_SHA_ENV = "MV_NATIVE_WORKER_MANIFEST_SHA256"
 WORKER_PATH = "scripts/bench2drive/carla_live_worker.py"
 FACTORY_PATH = "scripts/bench2drive/native_worker_factory.py"
+PACE_PATH = "src/hybrid_drive/experiments/pace_target_fast.py"
 _MANIFEST_SCHEMA = "mv-native-object-time-launch-v1"
 _SOURCE_LIMIT = 128 * 1024
 ALIGNMENT_PATH = "assets/alignment-backbones-v1/alignment-model-sources.json"
@@ -32,7 +33,7 @@ _MANDATORY = frozenset((
     "schema", "repository", "model_base", "sparse4d_runtime", "python", "python_read_roots", "runtime",
     "repository_sources", "repository_head", "adapter_sources", "model_assets", "sparse4d_assets",
 ))
-_OPTIONS = frozenset(("refine_braking", "reuse_adjacent_features", "replacement_boxes"))
+_OPTIONS = frozenset(("refine_braking", "reuse_adjacent_features", "replacement_boxes", "fast_pace_target_mps"))
 _attestation = None
 
 
@@ -75,6 +76,10 @@ def read_manifest(path, expected_sha=None):
             or not all(_relative(name).startswith(("src/hybrid_drive/", "scripts/bench2drive/"))
                        and _hex(value) for name, value in sources.items())):
         raise ValueError("Pin the repository worker and factory and restrict source names to code")
+    if "fast_pace_target_mps" in manifest:
+        value = manifest["fast_pace_target_mps"]
+        if type(value) not in (int,float) or not .3<value<=8. or PACE_PATH not in sources:
+            raise ValueError("The experimental pace target must be bounded and its source pinned")
     models = manifest["model_assets"]
     if type(models) is not dict or set(models) != set(_MODEL_ASSETS) or not all(map(_hex, models.values())):
         raise ValueError("Unexpected allowed model asset list")
@@ -189,18 +194,25 @@ def create_backend():
         fast=original.with_replacement_boxes(artifact)
     else:
         fast=original
-    backend = ObjectTimeHybrid(stack.encoder, CurvedFast(fast), stack.risk, stack.language,
+    planner = CurvedFast(fast)
+    pace = manifest.get("fast_pace_target_mps")
+    if pace is not None:
+        from hybrid_drive.experiments.pace_target_fast import PaceTargetFast
+        planner = PaceTargetFast(planner,pace)
+    backend = ObjectTimeHybrid(stack.encoder, planner, stack.risk, stack.language,
                                CanonicalSparse4DObserver(stack.observer, build_frame_batch=lambda capture:
                                    observer._camera_batch(capture, stack.observer._prep)),
                                reuse_adjacent_features=manifest.get("reuse_adjacent_features", False))
     runtime["threads"] = {"torch_intraop": torch.get_num_threads(), "torch_interop": torch.get_num_interop_threads(),
                           "opencv_requested": 1, "opencv_reported": cv2.getNumThreads()}
-    _attestation = _describe_backend(backend, manifest, runtime, bridge_sha, profile)
+    _attestation = _describe_backend(backend, fast, manifest, runtime, bridge_sha, profile)
     _attestation["launch_manifest_sha256"] = digest
     _attestation["active_box_profile"]=box_profile or "pinned-original"
     _attestation["reuse_adjacent_features"]=manifest.get("reuse_adjacent_features", False)
+    _attestation["fast_pace_target_mps"]=pace
     print("MV_ADJACENT_FEATURES " + json.dumps(_attestation["reuse_adjacent_features"]), file=sys.stderr,flush=True)
     print("MV_BOX_PROFILE "+json.dumps(_attestation["active_box_profile"],sort_keys=True),file=sys.stderr,flush=True)
+    print("MV_FAST_PACE_TARGET "+json.dumps(pace),file=sys.stderr,flush=True)
     return backend
 
 
@@ -250,7 +262,7 @@ def _load_source(name, entry):
     return module
 
 
-def _describe_backend(backend, manifest, runtime, bridge_sha, profile):
+def _describe_backend(backend, base_fast, manifest, runtime, bridge_sha, profile):
     from hybrid_drive.experiments.frozen_transfer_protocol import FIT_SHA256
     from hybrid_drive.experiments.object_time_hybrid import TIMED_MODEL_VERSION
     from hybrid_drive.fast.scene_fast_runtime import OBJECT_FIT_SHA, OBJECT_WEIGHTS_SHA, ROAD_FIT_SHA, ROAD_WEIGHTS_SHA
@@ -274,8 +286,8 @@ def _describe_backend(backend, manifest, runtime, bridge_sha, profile):
         raise ValueError("The actual verified MV-66 artifacts do not match the manifest")
     models = {
         "dino": backend.encoder._patch_encoder.backbone,
-        "geometry_boxes": backend.fast.base.box_head,
-        "geometry_road": backend.fast.base.road_head,
+        "geometry_boxes": base_fast.box_head,
+        "geometry_road": base_fast.road_head,
         "bridge": backend.risk,
         "pythia": backend.language.backbone,
         "independent_detector": sparse.base.detector,
@@ -292,7 +304,7 @@ def _describe_backend(backend, manifest, runtime, bridge_sha, profile):
         "composition": {
             "encoder": type(backend.encoder).__qualname__,
             "fast": type(backend.fast).__qualname__,
-            "base_fast": type(backend.fast.base).__qualname__,
+            "base_fast": type(base_fast).__qualname__,
             "observer": type(backend.observer).__qualname__,
             "base_observer": type(backend.observer.legacy_capture).__qualname__,
         },
