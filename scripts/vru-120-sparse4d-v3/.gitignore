@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+.venv/
+deps/
+official/
+official*.pth*
+official-source.tar.gz
+.download-*
