@@ -170,6 +170,17 @@ class SensorControlTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'verified synchronous'):
                 adapter._load_loop(str(path),'untouched')
 
+    def test_local_rear_optics_cannot_be_passed_to_the_official_adapter(self):
+        data = dict(project_root=str(_PROJECT), worker_python=sys.executable,
+                    factory='carla_worker_fixture:visible_veto_fixture', rear_axle_in_actor_ue_m=list(_AXLE),
+                    planar_verified=True, pinhole_verified=True, startup_budget_s=10., frame_budget_s=2.,
+                    slow_budget_s=.3, steering_calibration=None, camera_profile='rear_overlap_lab')
+        with TemporaryDirectory() as work:
+            path = Path(work) / 'config.json'
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError,'not qualified for the official evaluator'):
+                adapter._load_loop(str(path),'untouched')
+
     def test_native_agent_portion_accepts_pinned_python_37_grammar(self):
         script = Path(__file__).with_name('mv_bench2drive_agent.py')
         ast.parse(script.read_text(),feature_version=(3,7))

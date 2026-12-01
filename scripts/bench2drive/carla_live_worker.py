@@ -12,7 +12,7 @@ from re import fullmatch
 import sys
 from time import monotonic, sleep
 
-from carla_wire import CAMERA_PROFILES, RawObservation, lease_reply, read_observation, stop_reply, write_reply
+from carla_wire import LOCAL_CAMERA_PROFILES, OVERLAP_LAB_PROFILES, RawObservation, lease_reply, read_observation, stop_reply, write_reply
 
 
 _IDENTIFIER = r'[A-Za-z_][A-Za-z0-9_]*'
@@ -88,8 +88,11 @@ class BenchFrameWorker:
             raise ValueError('Only the timed mode may use same-frame waits')
         if slow_mode in _FORWARD_MODES and (self._reply_budget>_FORWARD_MAX_BUDGET or self._slow_budget>_FORWARD_MAX_AGE):
             raise ValueError('Forward mode needs a bounded frame deadline (up to 1s) and forecast age (up to 6s)')
-        if slow_mode in _SHADOW_MODES and (camera_profile!='near_stereo' or steering_profile is not None):
+        if slow_mode in _SHADOW_MODES and (camera_profile not in ('near_stereo',*OVERLAP_LAB_PROFILES) or steering_profile is not None):
             raise ValueError('Shadow lab requires the straight, calibrated near-stereo prototype')
+        if camera_profile in OVERLAP_LAB_PROFILES and (slow_mode not in ('fast','forward-surface-lab')
+                                                     or steering_profile is not None):
+            raise ValueError('Reframed optics are for the straight local comparisons only')
         self._limits, self._steering = limits, steering_profile
         self._mode, self._backend = slow_mode, _object_time(backend)
         self._history = SensorHistory(session=session,rear_axle_in_actor_ue_m=rear_axle_in_actor_ue_m,
@@ -344,7 +347,7 @@ def main(argv=None):
     parser.add_argument('--same-frame-wait-s',type=float,default=0.)
     parser.add_argument('--paused-simulator',action='store_true')
     parser.add_argument('--slow-mode',choices=SLOW_MODES,default='timed')
-    parser.add_argument('--camera-profile',choices=CAMERA_PROFILES,default='stock')
+    parser.add_argument('--camera-profile',choices=LOCAL_CAMERA_PROFILES,default='stock')
     parser.add_argument('--stereo-restart',action='store_true')
     parser.add_argument('--trace-frames',action='store_true')
     parser.add_argument('--steering-calibration',nargs=4,type=float,metavar=('WHEELBASE_M','MAX_RAD','MIN_MPS','MAX_MPS'))

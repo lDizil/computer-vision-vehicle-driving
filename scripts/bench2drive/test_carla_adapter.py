@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from carla_adapter import BoundDecision, LOW_SIZE, SensorHistory, translate_control
+from carla_adapter import BoundDecision, LOW_SIZE, SensorHistory, translate_control, _build_rig
 from carla_wire import (
     BODY_BYTES, CAMERA_NAMES, CAMERA_SHAPE, HEIGHT, WIDTH, ControlReply, FrameStamp, NavFix,
     RawObservation, camera_sensor_specs, pack_sensors, read_observation, read_reply, resolve_reply,
@@ -43,6 +43,29 @@ class AdapterFixture(unittest.TestCase):
     @staticmethod
     def history():
         return SensorHistory(session="route3255", rear_axle_in_actor_ue_m=(-1.4, 0., 0.), pinhole_verified=True)
+
+    def test_rear_overlap_keeps_front_calibration_and_changes_rear_visibility(self):
+        axle=(-1.35,0.,-.2)
+        old_id,old=_build_rig(axle,'near_stereo')
+        new_id,new=_build_rig(axle,'rear_overlap_lab')
+        assert old_id!=new_id
+        for a,b in zip(old[:3],new[:3],strict=True):
+            np.testing.assert_array_equal(a.intrinsic,b.intrinsic)
+            np.testing.assert_array_equal(a.ego_to_camera,b.ego_to_camera)
+        # A patch behind the rear axle was not a three-camera observation.
+        xyz=np.array((-5.0,.62,.44,1.))
+        def names(cals):
+            found=set()
+            for c in cals:
+                projected=c.intrinsic@(c.ego_to_camera@xyz)[:3]
+                if projected[2]<=c.near_m:
+                    continue
+                x,y=projected[:2]/projected[2]
+                if 1.<x<c.width-2. and 1.<y<c.height-2.:
+                    found.add(c.name)
+            return found
+        assert not {'CAM_L2','CAM_R2'}<=names(old)
+        assert {'CAM_B0','CAM_L2','CAM_R2'}<=names(new)
 
     def test_actual_wrapper_tuple_shape_rgb_and_axis_mirroring(self):
         stamp = FrameStamp("route3255", 35, 100_000)

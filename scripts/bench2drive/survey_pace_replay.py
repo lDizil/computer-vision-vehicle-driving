@@ -1,7 +1,7 @@
 """Survey a fixed causal recording; never writes or replaces a controller reply."""
 
 import argparse
-from dataclasses import asdict,replace
+from dataclasses import asdict
 from hashlib import sha256
 import json
 from math import atan2
@@ -14,10 +14,7 @@ import cv2
 if not __debug__:
     raise RuntimeError('This evidence runner requires the frozen source/hash checks under Python assertions')
 
-from carla_adapter import SensorHistory
-from carla_wire import ControlReply
-from reactive_occlusion_world import OcclusionWireWorld
-from reactive_wire_world import OBSERVATION_STRIDE_TICKS, REAR_AXLE_IN_ACTOR_UE_M, _describe
+from replay_handover import reconstruct
 from hybrid_drive.contracts.motion import EgoMotion
 from hybrid_drive.contracts.planning import Candidate,CandidateSet
 from hybrid_drive.contracts.trajectory import Pose2D,Trajectory
@@ -35,10 +32,6 @@ _TRACES = {
         ('0df30e474d0e37f2999ea7e2ec43ec2ce3534320444b0a936e0260298ba95a9c', (6.0, 8.5, 9.5, 10.5, 12.0)),
 }
 _CANDIDATES=('maintain','ease_forward','accelerate')
-
-
-def normalize(packet):
-    return json.loads(json.dumps(_describe(packet)))
 
 
 def ready_from_record(audit,pair):
@@ -60,26 +53,8 @@ def replay(root, arm, where):
     if sha256(raw).hexdigest()!=_TRACES[arm][0]:
         raise ValueError(f'Trace bytes do not match the frozen input for {arm}')
     receipt=json.loads(raw)
-    session=receipt['prehistory_camera']['session']
-    world=OcclusionWireWorld(arm.split('-forward')[0].removesuffix('-fast'),session=session,
-                             approach='long',camera_profile='near_stereo')
-    world._ego.x_m=-2.5
-    world._ego.speed_mps=5.
-    world._approach=replace(world._approach,exit_tick=world._approach.exit_tick+OBSERVATION_STRIDE_TICKS,
-                            deadline_ticks=world._approach.deadline_ticks+OBSERVATION_STRIDE_TICKS)
-    hs=SensorHistory(session=session,rear_axle_in_actor_ue_m=REAR_AXLE_IN_ACTOR_UE_M,
-                     pinhole_verified=True,camera_profile='near_stereo')
-    lead=world.observe()
-    assert normalize(lead)==receipt['prehistory_camera']
-    assert hs.accept(lead).previous is None
-    world.apply_reply(lead,ControlReply(lead.stamp,lead.sha256,'candidate',(0.,0.,0.)))
-    assert normalize(world.observe())==receipt['handover']
     observations=[]
-    for row in receipt['trace']:
-        packet=world.observe()
-        assert normalize(packet)==row['observation']
-        pair=hs.accept(packet)
-        when=packet.stamp.sim_us/1e6-.5
+    for when,packet,pair,row in reconstruct(arm,receipt):
         row_audit=where.get(when)
         if row_audit is not None:
             assert row_audit['source_sha256']==packet.sha256
@@ -106,11 +81,6 @@ def replay(root, arm, where):
                                  'baseline_selected':row['worker']['selected_id'],'stereo_wall_s':took,
                                  'near_stereo_wall_s':close_took,
                                  'high_sha256':high.content_sha256,'surveys':paths})
-        prior=row['reply']
-        assert prior['source_sha256']==packet.sha256
-        reply=ControlReply(packet.stamp,prior['source_sha256'],prior['status'],tuple(prior['control']))
-        assert world.apply_reply(packet,reply)==row['applied_ticks']
-        assert normalize(world.observe())==row['next_observation']
     assert len(observations)==len(where)
     return {'arm':arm,'trace_sha256':sha256(raw).hexdigest(),'observations':observations}
 

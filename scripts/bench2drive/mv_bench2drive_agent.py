@@ -16,7 +16,7 @@ from srunner.scenariomanager.timer import GameTime
 
 from carla_frame_supervisor import FrameSupervisor
 from carla_navfix import PlanarNavFixProducer, SENSOR_IDS as NAV_IDS
-from carla_wire import CAMERA_NAMES, CAMERA_PROFILES, camera_sensor_specs, pack_sensors, resolve_reply
+from carla_wire import CAMERA_NAMES, CAMERA_PROFILES, OVERLAP_LAB_PROFILES, camera_sensor_specs, pack_sensors, resolve_reply
 
 
 _ALL_IDS = frozenset(CAMERA_NAMES) | NAV_IDS
@@ -183,6 +183,8 @@ def _load_loop(config_path, session):
     if mode in ('forward','forward-zone') and (frame>1. or slow>6.):
         raise ValueError('Forward mode needs a bounded frame deadline (up to 1s) and forecast age (up to 6s)')
     camera_profile=config.get('camera_profile','stock')
+    if camera_profile in OVERLAP_LAB_PROFILES:
+        raise ValueError('Reframed optics are not qualified for the official evaluator')
     restart=config.get('stereo_restart',False)
     if camera_profile not in CAMERA_PROFILES or type(restart) is not bool or (restart and not same_frame_wait):
         raise ValueError('Stereo restart requires an explicit camera profile and synchronous wait')

@@ -55,3 +55,5 @@ python -m pytest -q -p no:cacheprovider tests/unit/test_pace_visibility.py tests
 
 - Пин сводки парного нативного прогона: `2645f3a70de93e9c476d6b96c18154c89bda2e26738d5b3dfe812f077b2e1dc4`.
 - Пин обследования двух диапазонов стерео: `3896563b6753554b9f8c6f0aca4f85a1c524432beec002cd20d44001e655f077`.
+
+[Следующая проверка: перепроверка боксов и оптика](hybrid-box-reobservation.md).

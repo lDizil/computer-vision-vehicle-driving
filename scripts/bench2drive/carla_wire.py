@@ -38,16 +38,28 @@ _STATUS = frozenset(("candidate", "no_decision", "stale_frame", "stale_plan", "d
 _STOP = (0., 0., 1.)
 
 
+SURROUND_OVERLAP_LAB = "surround_overlap_lab"
+REAR_OVERLAP_LAB = "rear_overlap_lab"
+OVERLAP_LAB_PROFILES = (SURROUND_OVERLAP_LAB, REAR_OVERLAP_LAB)
 CAMERA_PROFILES = ("stock", "near_stereo")
+LOCAL_CAMERA_PROFILES = (*CAMERA_PROFILES, *OVERLAP_LAB_PROFILES)
 
 
 def camera_geometry(profile="stock"):
-    if profile not in CAMERA_PROFILES:
+    if profile not in LOCAL_CAMERA_PROFILES:
         raise ValueError("Unknown six-camera mounting profile")
     geometry=[]
     for i,(x,y,z,yaw) in enumerate(CAMERA_MOUNTS):
-        if profile=="near_stereo" and i in (1,2):
+        if profile in ("near_stereo",*OVERLAP_LAB_PROFILES) and i in (1,2):
             geometry.append((x,y,z,(-28. if i==1 else 28.),-19.,140.))
+        elif profile in OVERLAP_LAB_PROFILES and (i>=3 or profile==SURROUND_OVERLAP_LAB):
+            # One locally tested optical variant. More rear overlap and a
+            # front axial baseline; the number and order of cameras is fixed.
+            if i==0:
+                x=.1
+            if i in (3,4):
+                yaw=-146. if i==3 else 146.
+            geometry.append((x,y,z,yaw,-18.,126. if i in (3,4) else 110.))
         else:
             geometry.append((x,y,z,yaw,0.,FOV_DEG))
     return tuple(geometry)
