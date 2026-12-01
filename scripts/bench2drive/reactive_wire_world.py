@@ -109,17 +109,22 @@ class ReactiveWireWorld:
         # Match the worker's UE rear-axle pose and its exact pinhole rig. Geometry
         # below is built in UE (right-positive) but the rig takes MV ego axes.
         ego_from_world = invert_pose(_S @ _ue_transform(nav.pose_xyz_rpy_ue) @ _S)
-        ground = _ROAD
-        objects = _STATIC_OBJECTS
-        if self._pedestrian_y_m is not None:
-            objects = (*objects, *_pedestrian(self._pedestrian_y_m))
+        scene = self._scene()
         camera_data = {}
         for cal in self._rig:
-            bgra = _raster(cal,ego_from_world @ _S,ground,objects,textured_ground=self._textured_ground)
+            bgra = self._render_camera(cal, ego_from_world @ _S, scene)
             camera_data[cal.name] = (stamp.frame, memoryview(bgra).cast("B", shape=CAMERA_SHAPE))
         self._current = pack_sensors(camera_data, session=stamp.session, frame=stamp.frame,
                                      game_time_s=stamp.sim_us / 1e6, navigation=nav)
         return self._current
+
+    def _scene(self):
+        if self._pedestrian_y_m is None:
+            return _STATIC_OBJECTS
+        return (*_STATIC_OBJECTS, *_pedestrian(self._pedestrian_y_m))
+
+    def _render_camera(self, cal, ego_from_ue_world, scene):
+        return _raster(cal, ego_from_ue_world, _ROAD, scene, textured_ground=self._textured_ground)
 
     def apply_reply(self, packet, reply):
         """Hold exactly one source-bound ControlReply for up to ten 50 ms steps."""
@@ -192,24 +197,12 @@ class ReactiveWireWorld:
         }
 
 
-def run_episode(scenario, *, session, worker_argv, worker_env=None, worker_cwd=None,
-                startup_budget_s=30., frame_budget_s=10., rear_axle_in_actor_ue_m=REAR_AXLE_IN_ACTOR_UE_M,
-                steering_calibration=None, on_capture=None, stderr_file=None,
-                camera_profile="stock", textured_ground=False):
-    """Run a fresh real FrameSupervisor with caller-owned worker argv, env and factory.
-
-    on_capture, if supplied, is evaluator-only and receives each RawObservation
-    outside the wall budget. Terminal captures are verified locally, not sent.
-    """
+def run_wire_world(world, *, worker_argv, worker_env=None, worker_cwd=None, startup_budget_s=30.,
+                   frame_budget_s=10., can_steer=False, on_capture=None, stderr_file=None):
+    """Drive a reactive world with one source-bound supervisor reply per observation."""
     for budget in (startup_budget_s, frame_budget_s):
         if isinstance(budget, bool) or not isfinite(budget) or not 0. < budget <= 300.:
             raise ValueError("Expected finite positive local wall budgets, in seconds")
-    axle = tuple(rear_axle_in_actor_ue_m)
-    calibration = None if steering_calibration is None else tuple(steering_calibration)
-    world = ReactiveWireWorld(scenario, session=session, rear_axle_in_actor_ue_m=axle,
-                              steering_calibration=calibration,camera_profile=camera_profile,
-                              textured_ground=textured_ground)
-    can_steer = calibration is not None
 
     def capture():
         packet = world.observe()
@@ -263,6 +256,28 @@ def run_episode(scenario, *, session, worker_argv, worker_env=None, worker_cwd=N
         applied_candidate_replies=sum(row["applied_ticks"] > 0 and row["reply"]["status"] == "candidate" for row in trace),
         applied_fallback_replies=sum(row["applied_ticks"] > 0 and row["reply"]["status"] != "candidate" for row in trace),
     )
+    return {"initial_observation": initial, "trace": trace, "metrics": metrics}
+
+
+def run_episode(scenario, *, session, worker_argv, worker_env=None, worker_cwd=None,
+                startup_budget_s=30., frame_budget_s=10., rear_axle_in_actor_ue_m=REAR_AXLE_IN_ACTOR_UE_M,
+                steering_calibration=None, on_capture=None, stderr_file=None,
+                camera_profile="stock", textured_ground=False):
+    """Run a fresh real FrameSupervisor with caller-owned worker argv, env and factory.
+
+    on_capture, if supplied, is evaluator-only and receives each RawObservation
+    outside the wall budget. Terminal captures are verified locally, not sent.
+    """
+    axle = tuple(rear_axle_in_actor_ue_m)
+    calibration = None if steering_calibration is None else tuple(steering_calibration)
+    world = ReactiveWireWorld(scenario, session=session, rear_axle_in_actor_ue_m=axle,
+                              steering_calibration=calibration,camera_profile=camera_profile,
+                              textured_ground=textured_ground)
+    execution = run_wire_world(
+        world, worker_argv=worker_argv, worker_env=worker_env, worker_cwd=worker_cwd,
+        startup_budget_s=startup_budget_s, frame_budget_s=frame_budget_s,
+        can_steer=calibration is not None, on_capture=on_capture, stderr_file=stderr_file,
+    )
     return {
         "schema": "mv-synthetic-reactive-frame-wire-v1",
         "scope": "20 Hz deterministic toy world with real local frame wire; not CARLA or an official route",
@@ -302,9 +317,7 @@ def run_episode(scenario, *, session, worker_argv, worker_env=None, worker_cwd=N
                 "half_width_m": PEDESTRIAN_HALF_WIDTH_M,
             } if scenario == "pedestrian-crossing" else None,
         },
-        "initial_observation": initial,
-        "trace": trace,
-        "metrics": metrics,
+        **execution,
     }
 
 
@@ -369,10 +382,13 @@ def _describe(packet):
 
 
 def _touches_pedestrian(ego, y):
+    return _touches_footprint(ego, CROSSING_X_M, y, PEDESTRIAN_HALF_LENGTH_M, PEDESTRIAN_HALF_WIDTH_M)
+
+
+def _touches_footprint(ego, x, y, pw, ph):
     c, s = cos(ego.yaw_rad), sin(ego.yaw_rad)
-    dx = CROSSING_X_M - (ego.x_m + EGO_CENTER_FROM_REAR_M * c)
+    dx = x - (ego.x_m + EGO_CENTER_FROM_REAR_M * c)
     dy = y - (ego.y_m + EGO_CENTER_FROM_REAR_M * s)
-    pw, ph = PEDESTRIAN_HALF_LENGTH_M, PEDESTRIAN_HALF_WIDTH_M
     ew, eh = EGO_HALF_LENGTH_M, EGO_HALF_WIDTH_M
     ac, ass = abs(c), abs(s)
     return (abs(dx) <= pw + ew * ac + eh * ass

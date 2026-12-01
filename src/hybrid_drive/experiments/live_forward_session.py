@@ -14,6 +14,7 @@ from hybrid_drive.experiments.forward_risk import ForecastComputation,ForwardRis
 from hybrid_drive.experiments.hybrid_replay import _BRAKING,_LIMITS
 from hybrid_drive.experiments.live_hybrid import OutOfPlanningEnvelope
 from hybrid_drive.experiments.object_time_hybrid import ObjectTimeHybrid,PreparedObjectTime
+from hybrid_drive.experiments.occlusion_risk import OcclusionRiskEstimator
 from hybrid_drive.safety.arbiter import ArbitrationDecision,SafetyArbiter
 
 
@@ -46,19 +47,23 @@ class LiveForwardSession:
 
     def __init__(self,model: ObjectTimeHybrid,*,epoch_id: str,max_wall_age_s: float=6.,
                  clock: Callable[[],float]=monotonic,enable_camera_reobservation: bool=False,
-                 minimum_lead_s: float=.5,use_conflict_zone: bool=False):
+                 minimum_lead_s: float=.5,use_conflict_zone: bool=False,shadow_mode: str | None=None):
         age=finite_real(max_wall_age_s,'maximum forecast age')
         lead=finite_real(minimum_lead_s,'minimum useful lead')
         if age<=0. or lead<=0.:
             raise ValueError('Forecast age and minimum lead must be positive')
-        if type(enable_camera_reobservation) is not bool or type(use_conflict_zone) is not bool:
-            raise ValueError('Forecast confirmation features must be enabled explicitly')
+        if (any(type(flag) is not bool for flag in (enable_camera_reobservation,use_conflict_zone))
+                or shadow_mode not in (None,'box','surface')
+                or (shadow_mode is not None and (use_conflict_zone or enable_camera_reobservation))):
+            raise ValueError('Select one explicitly enabled forecast confirmation strategy')
         self._model=model
         self._epoch=identifier(epoch_id,'capture epoch')
-        self._estimator=ForwardRiskEstimator(model)
+        self._estimator=(ForwardRiskEstimator(model) if shadow_mode is None else
+                         OcclusionRiskEstimator(model,measured_surface=shadow_mode=='surface'))
         self._age=age
         self._lead=lead
         self._use_conflict_zone=use_conflict_zone
+        self._use_occlusion=shadow_mode is not None
         self._clock=clock
         self._arbiter=SafetyArbiter(_LIMITS,_BRAKING)
         self._worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='mv-forward')
@@ -100,7 +105,8 @@ class LiveForwardSession:
         if self._publication is not None:
             check=review_forecast(ready,self._publication,epoch_id=self._epoch,clock=self._clock,max_wall_age_s=self._age,
                                   minimum_lead_s=self._lead,camera_history=self._observations(current),
-                                  use_conflict_zone=self._use_conflict_zone)
+                                  use_conflict_zone=self._use_conflict_zone,
+                                  occlusion_capture=current_high if self._use_occlusion else None)
             if check.disposition in ('expired_wall_age','risk_window_too_late','invalid_forecast_clock','expired_during_arbitration'):
                 self._publication=None
         # Keep the identical current Fast decision for the transport to fall

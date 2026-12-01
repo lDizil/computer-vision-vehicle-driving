@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import asdict
 import importlib
 import json
 from math import isfinite
@@ -19,7 +20,8 @@ _FACTORY_REFERENCE = _IDENTIFIER + r'(?:\.' + _IDENTIFIER + r')*:' + _IDENTIFIER
 _MAX_LOCAL_FRAME_S = 30.
 _MAX_PAUSED_WAIT_S = 8.
 _POLL_S = .002
-_FORWARD_MODES = ('forward', 'forward-zone')
+_SHADOW_MODES = {'forward-shadow-lab':'box', 'forward-surface-lab':'surface'}
+_FORWARD_MODES = ('forward', 'forward-zone', *_SHADOW_MODES)
 SLOW_MODES = ('fast', 'timed', *_FORWARD_MODES)
 _FORWARD_MAX_BUDGET = 1.
 _FORWARD_MAX_AGE = 6.
@@ -86,6 +88,8 @@ class BenchFrameWorker:
             raise ValueError('Only the timed mode may use same-frame waits')
         if slow_mode in _FORWARD_MODES and (self._reply_budget>_FORWARD_MAX_BUDGET or self._slow_budget>_FORWARD_MAX_AGE):
             raise ValueError('Forward mode needs a bounded frame deadline (up to 1s) and forecast age (up to 6s)')
+        if slow_mode in _SHADOW_MODES and (camera_profile!='near_stereo' or steering_profile is not None):
+            raise ValueError('Shadow lab requires the straight, calibrated near-stereo prototype')
         self._limits, self._steering = limits, steering_profile
         self._mode, self._backend = slow_mode, _object_time(backend)
         self._history = SensorHistory(session=session,rear_axle_in_actor_ue_m=rear_axle_in_actor_ue_m,
@@ -100,7 +104,8 @@ class BenchFrameWorker:
             self._session = LiveForwardSession(self._backend,epoch_id=session,max_wall_age_s=self._slow_budget,
                                                minimum_lead_s=_REACTION_LEAD+self._reply_budget,
                                                enable_camera_reobservation=slow_mode=='forward',
-                                               use_conflict_zone=slow_mode=='forward-zone')
+                                               use_conflict_zone=slow_mode=='forward-zone',
+                                               shadow_mode=_SHADOW_MODES.get(slow_mode))
         else:
             self._session = None
         self._closed = False
@@ -172,10 +177,10 @@ class BenchFrameWorker:
             else:
                 reply=translate(selected)
                 used=selected.arbitration.slow
-                if self._mode=='forward-zone' and used.used and reply.status in ('controller_scope','inadmissible'):
+                if self._mode in ('forward-zone',*_SHADOW_MODES) and used.used and reply.status in ('controller_scope','inadmissible'):
                     # The verified candidate can still be outside this controller's scope.
                     # Never turn a hypothesis into an unrequested full-brake command.
-                    summary['retired_slow']='zone_nomination_untranslatable'
+                    summary['retired_slow']='zone_nomination_untranslatable' if self._mode=='forward-zone' else 'shadow_nomination_untranslatable'
                     selected=fast
                     reply=translate(selected)
                     used=selected.arbitration.slow
@@ -242,6 +247,8 @@ class BenchFrameWorker:
             summary['worker_busy']=step.worker_busy
             if self._mode=='forward-zone' and step.advisory and step.advisory.camera:
                 summary['zone_camera_status']=step.advisory.camera.status
+            if self._mode in _SHADOW_MODES and step.advisory and step.advisory.shadow:
+                summary['shadow']=asdict(step.advisory.shadow)
             return (LiveFrameDecision(step.plan,step.arbitration,step.last_worker_status),
                     LiveFrameDecision(step.plan,step.fast_arbitration,'fast_fallback'))
 

@@ -17,6 +17,13 @@ from hybrid_drive.experiments.forward_zone import review_contact_zone
 from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
 from hybrid_drive.experiments.metric_region_support import DepthAssociation, MetricFrameLease, associate_metric_pair
 from hybrid_drive.experiments.object_time_hybrid import PreparedObjectTime
+from hybrid_drive.experiments.occlusion_action import ShadowChoice, review_shadow_choice
+from hybrid_drive.experiments.occlusion_geometry import SurfaceWitness, consistent_rear, inspect_shadow
+from hybrid_drive.experiments.stereo_screen import (
+    MeasuredScreen, comparable_screen_shape, observe_screens, shadow_line_from_surface,
+)
+from hybrid_drive.experiments.stop_resume import same_wire_rgb
+from hybrid_drive.experiments.live_hybrid import _same_capture
 from hybrid_drive.fast.forecast_proposals import ForecastObject
 from hybrid_drive.geometry.rigid import invert_pose
 from hybrid_drive.safety.arbiter import ArbitrationDecision, SafetyArbiter
@@ -26,6 +33,8 @@ from hybrid_drive.safety.timed_contact import measure_timed_contacts
 
 FORWARD_MODEL_VERSION = 'forward-risk-revalidated-v1'
 ZONE_MODEL_VERSION = 'forward-risk-zone-v1'
+OCCLUSION_MODEL_VERSION = 'forward-shadow-lab-v1'
+SURFACE_MODEL_VERSION = 'forward-surface-lab-v1'
 METRIC_MODEL_VERSION = 'forward-risk-depth-surface-v1'
 CONTACT_MARGIN_M = .05
 CLEARANCE_MARGIN_M = .25
@@ -86,6 +95,35 @@ class ForecastEvent:
 
 
 @dataclass(frozen=True)
+class OcclusionForecast(ForecastEvent):
+    source_surfaces: tuple[SurfaceWitness, ...]
+
+    def __post_init__(self):
+        super().__post_init__()
+        if (not self.source_surfaces or any(not isinstance(s, SurfaceWitness)
+                or s.capture_sha256 != self.independent_capture_sha256
+                or s.frame_time_us != round(self.source_t_s * 1e6) for s in self.source_surfaces)
+                or any(self.track.velocity)):
+            raise ValueError('A shadow advisory needs a captured stationary surface hypothesis')
+
+
+@dataclass(frozen=True)
+class SurfaceOcclusionForecast(ForecastEvent):
+    source_screen: MeasuredScreen
+    world_anchor: tuple[float, float, float]
+
+    def __post_init__(self):
+        super().__post_init__()
+        anchor=tuple(finite_real(x,'screen world center') for x in self.world_anchor)
+        if (not isinstance(self.source_screen,MeasuredScreen) or len(anchor)!=3
+                or self.source_screen.snapshot_sha256!=self.independent_capture_sha256
+                or self.source_screen.frame_time_us!=round(self.source_t_s*1e6)
+                or any(self.track.velocity)):
+            raise ValueError('A surface advisory requires a bound measured screen')
+        object.__setattr__(self,'world_anchor',anchor)
+
+
+@dataclass(frozen=True)
 class PublishedForecast:
     event: ForecastEvent
     epoch_id: str
@@ -106,6 +144,7 @@ class AdviceReview:
     matched_actor_id: str | None = None
     camera: CameraReobservation | None = None
     metric: DepthAssociation | None = None
+    shadow: ShadowChoice | None = None
 
 
 def world_track(actor: ForecastObject,snapshot) -> WorldTrack:
@@ -121,10 +160,11 @@ def review_forecast(
     ready: PreparedObjectTime, publication: PublishedForecast, *, epoch_id: str,
     clock: Callable[[], float] = monotonic, max_wall_age_s: float = 6., minimum_lead_s: float = .5,
     camera_history: tuple = (), metric_lease: MetricFrameLease | None = None,
-    use_conflict_zone: bool = False,
+    use_conflict_zone: bool = False, occlusion_capture=None,
 ) -> AdviceReview:
     """Recheck the hazard and nominate only a newly justified candidate."""
-    if type(use_conflict_zone) is not bool or (use_conflict_zone and metric_lease is not None):
+    if (type(use_conflict_zone) is not bool or (use_conflict_zone and metric_lease is not None)
+            or (occlusion_capture is not None and (use_conflict_zone or metric_lease is not None))):
         raise ValueError('Select one explicit forecast confirmation strategy')
     now=finite_real(clock(),'current monotonic time')
     epoch=identifier(epoch_id,'capture epoch')
@@ -154,7 +194,10 @@ def review_forecast(
     if (event.rig_id!=ready.current.rig_id or sim_s<=source_t
             or ready.current.content_sha256==event.source_capture_sha256):
         return AdviceReview('not_a_new_compatible_view',fast,lead)
-    if lead<lead_limit:
+    occlusion=isinstance(event,(OcclusionForecast,SurfaceOcclusionForecast))
+    if occlusion != (occlusion_capture is not None):
+        return AdviceReview('wrong_forecast_confirmation_strategy',fast,lead)
+    if (not occlusion and lead<lead_limit) or (occlusion and sim_s>=end):
         return AdviceReview('risk_window_too_late',fast,lead)
     first=fast.selection.candidate_id
     valid=tuple(a.candidate_id for a in fast.selection.assessments if a.report.within_limits)
@@ -192,6 +235,24 @@ def review_forecast(
         if not applied.slow.used:
             return observed('rejected_fresh_nomination')
         return observed('applied_fresh_forecast',applied)
+
+    if occlusion:
+        _same_capture(ready.current,occlusion_capture)
+        if not same_wire_rgb(ready.current,occlusion_capture):
+            return AdviceReview('unbound_shadow_pixels',fast,lead)
+        line,status=_forecast_shadow_line(event,ready.current,occlusion_capture)
+        if line is None:
+            return AdviceReview(status,fast,lead)
+        check=review_shadow_choice(ready,line,first,valid,held_only=isinstance(event,SurfaceOcclusionForecast))
+
+        def observed_shadow(disposition,action=fast):
+            return AdviceReview(disposition,action,lead,event.track.source_id,shadow=check)
+
+        if check.preference is None:
+            return observed_shadow(check.disposition)
+        version=SURFACE_MODEL_VERSION if isinstance(event,SurfaceOcclusionForecast) else OCCLUSION_MODEL_VERSION
+        return nominate(check.preference,observed_shadow,version,
+                        'Current stereo geometry confirms a side shadow and a smaller admissible approach step.')
 
     if use_conflict_zone:
         check=review_contact_zone(ready,event,first,valid,(lead,end-sim_s),camera_history,
@@ -307,6 +368,25 @@ def review_forecast(
     version=METRIC_MODEL_VERSION if added else FORWARD_MODEL_VERSION
     return nominate(new_choice,observed,version,f'Current observation confirms the scheduled risk for {match.object_id}.',
                     lease=metric_lease if added else None)
+
+
+def _forecast_shadow_line(event, low, high):
+    if isinstance(event,SurfaceOcclusionForecast):
+        screens=tuple(v for v in observe_screens(high,world_anchor=event.world_anchor) if np.all(
+            np.abs(np.asarray(v.center_in_world(high))-event.world_anchor)<=(.60,.55,.48)))
+        if len(screens)!=1 or not comparable_screen_shape(event.source_screen,screens[0]):
+            return None,'fresh_surface_missing_or_ambiguous'
+        line=shadow_line_from_surface(high,screens[0])
+        return line,'side_shadow_not_confirmed'
+    occluder=_in_current_ego(event,low,0.)
+    if occluder is None:
+        return None,'shadow_outside_current_metric_envelope'
+    observed=inspect_shadow(high,occluder)
+    if observed.evidence is None:
+        return None,observed.disposition
+    if not consistent_rear(event.source_surfaces,observed.evidence.surfaces):
+        return None,'shadow_source_range_changed'
+    return observed.evidence.guard_line_x_m,'confirmed'
 
 
 def _in_current_ego(event,snapshot,age_s):
