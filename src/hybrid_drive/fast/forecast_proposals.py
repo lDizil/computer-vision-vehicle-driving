@@ -106,11 +106,14 @@ def propose_from_forecast(
     reference_pose: Pose2D,
     forward_speed_mps: float,
     objects: Sequence[ForecastObject],
+    *,
+    initial_acceleration_mps2: float | None = None,
 ) -> ForecastProposals:
     """Make and rank distinct forward-only candidates on a shared 2.5 s grid.
 
-    The speed must come from the past observations. We score rectangular
-    footprints from t=0 every 0.125 s, with constant yaw/velocity for objects.
+    With a measured initial acceleration, profiles join it with a bounded
+    jerk ramp. The recorded displacement-only policy is unchanged.
+    We score rectangular footprints from t=0 every 0.125 s, with constant yaw/velocity for objects.
     An untouched profile keeps its nominal priority; touched ones are ordered
     by fewer affected samples, later first contact, then higher minimum gap.
     Empty forecasts retain nominal order without reporting a clearance value.
@@ -122,15 +125,20 @@ def propose_from_forecast(
     speed = finite_real(forward_speed_mps, "forward_speed_mps")
     if not 0.0 <= speed <= _MAX_SPEED_MPS:
         raise ValueError(f"forward_speed_mps must be in [0, {_MAX_SPEED_MPS:g}]")
+    measured = None if initial_acceleration_mps2 is None else finite_real(
+        initial_acceleration_mps2, "initial acceleration",
+    )
+    if measured is not None and abs(measured)>30.:
+        raise ValueError("Measured acceleration is outside the simulator planning envelope")
     ordered_objects = _ordered_objects(objects)
-    forecast_hash = _forecast_hash(snapshot_id, ref_time_us, reference_pose, speed, ordered_objects)
+    forecast_hash = _forecast_hash(snapshot_id, ref_time_us, reference_pose, speed, ordered_objects, measured)
 
     times = np.arange(_POSE_COUNT * _SCORE_SUBSTEPS + 1) * (_INTERVAL_S / _SCORE_SUBSTEPS)
     footprints = _forecast_footprints(ordered_objects, times) if ordered_objects else None
     sampled_profiles = []
     scored = []
     for priority, (name, acceleration) in enumerate(_PROFILES):
-        dense_x = _profile_forward_x(times, speed, acceleration)
+        dense_x = _planning_profile_x(times, speed, acceleration, measured)
         sampled_x = dense_x[_SCORE_SUBSTEPS::_SCORE_SUBSTEPS]
         if any(np.max(np.abs(sampled_x - earlier)) <= _DUPLICATE_TOL_M for earlier in sampled_profiles):
             continue
@@ -168,7 +176,7 @@ def _ordered_objects(objects):
     return tuple(sorted(values, key=lambda obj: obj.object_id))
 
 
-def _forecast_hash(snapshot_id, ref_time_us, reference_pose, speed, objects):
+def _forecast_hash(snapshot_id, ref_time_us, reference_pose, speed, objects, initial_ax):
     payload = {
         "schema": "metric-proposals-v1",
         "snapshot_id": snapshot_id,
@@ -177,7 +185,54 @@ def _forecast_hash(snapshot_id, ref_time_us, reference_pose, speed, objects):
         "forward_speed_mps": speed,
         "objects": [asdict(obj) for obj in objects],
     }
+    if initial_ax is not None:
+        payload["schema"]="metric-proposals-measured-jerk-v1"
+        payload["initial_acceleration_mps2"]=initial_ax
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _planning_profile_x(times, speed, target_ax, initial_ax):
+    if initial_ax is None or initial_ax==target_ax:
+        return _profile_forward_x(times,speed,target_ax)
+    duration=max(_INTERVAL_S,abs(target_ax-initial_ax)/12.)
+    jerk=(target_ax-initial_ax)/duration
+    settled_speed=speed+initial_ax*duration+.5*jerk*duration**2
+    distance=[]
+    for t in times:
+        phase=min(t,duration)
+        value=_capped_speed_distance(speed,initial_ax,jerk,phase)
+        if t>phase:
+            value+=_capped_speed_distance(settled_speed,target_ax,0.,t-phase)
+        distance.append(value)
+    return np.asarray(distance,dtype=np.float64)
+
+
+def _capped_speed_distance(v,ax,jerk,end):
+    # Integrate the speed polynomial in each interval where it is inside
+    # the forward-speed limits; use constant speed on a clipped interval.
+    boundaries=[0.,end]
+    for cap in (0.,_MAX_SPEED_MPS):
+        if jerk!=0.:
+            discriminant=ax*ax-2*jerk*(v-cap)
+            if discriminant>=0.:
+                root=math.sqrt(discriminant)
+                boundaries.extend(t for t in ((-ax-root)/jerk,(-ax+root)/jerk) if 0.<t<end)
+        elif ax!=0.:
+            root=(cap-v)/ax
+            if 0.<root<end:
+                boundaries.append(root)
+    boundaries.sort()
+    result=0.
+    for a,b in zip(boundaries,boundaries[1:]):
+        mid=(a+b)/2
+        speed=v+ax*mid+.5*jerk*mid**2
+        if speed<=0.:
+            continue
+        if speed>=_MAX_SPEED_MPS:
+            result+=_MAX_SPEED_MPS*(b-a)
+        else:
+            result+=v*(b-a)+.5*ax*(b*b-a*a)+(jerk/6)*(b**3-a**3)
+    return result
 
 
 def _profile_forward_x(times: NDArray[np.float64], speed: float, acceleration: float) -> NDArray[np.float64]:

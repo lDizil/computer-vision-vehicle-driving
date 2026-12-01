@@ -27,7 +27,7 @@ _CONFIG_KEYS = frozenset((
     'rear_axle_in_actor_ue_m', 'planar_verified', 'pinhole_verified', 'steering_calibration',
     'startup_budget_s', 'frame_budget_s', 'slow_budget_s',
 ))
-_OPTIONAL_KEYS = frozenset(('factory_import_root', 'same_frame_wait_s', 'synchronous_wait_verified'))
+_OPTIONAL_KEYS = frozenset(('factory_import_root', 'same_frame_wait_s', 'synchronous_wait_verified', 'slow_mode'))
 
 
 def get_entry_point():
@@ -176,6 +176,12 @@ def _load_loop(config_path, session):
     if (type(sync) is not bool or not _finite_real(same_frame_wait)
             or not 0. <= same_frame_wait <= min(8., frame, slow) or (same_frame_wait and not sync)):
         raise ValueError('Waiting for current Slow requires a verified synchronous tick and bounded wall time')
+    mode = config.get('slow_mode', 'timed')
+    if mode not in ('fast','timed','forward') or (mode!='timed' and same_frame_wait):
+        raise ValueError('Only an explicit timed mode may use a same-frame wait')
+    if mode=='forward' and (frame>1. or slow>6.):
+        raise ValueError('Forward mode needs a bounded frame deadline (up to 1s) and forecast age (up to 6s)')
+    args.extend(('--slow-mode', mode))
     if same_frame_wait:
         args.extend(('--same-frame-wait-s', str(same_frame_wait), '--paused-simulator'))
     search_path = (project / 'src', worker.parent)

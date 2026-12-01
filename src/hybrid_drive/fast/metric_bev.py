@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 from torch.nn.functional import grid_sample
 
+from hybrid_drive.contracts.motion import EgoMotion
 from hybrid_drive.contracts.sensors import CameraSnapshot
 from hybrid_drive.geometry.rigid import invert_pose
 from hybrid_drive.neural.surround_features import SurroundFeatures
@@ -111,6 +112,12 @@ def past_forward_speed(current: CameraSnapshot, previous: CameraSnapshot) -> flo
     if not isfinite(longitudinal):
         raise ValueError("Past ego velocity must be finite")
     return longitudinal
+
+
+def observed_planning_motion(current: CameraSnapshot, previous: CameraSnapshot) -> EgoMotion:
+    """A trusted current sensor value is not the previous interval average."""
+    average = past_forward_speed(current,previous)  # checks the causal history in both modes
+    return current.motion if current.motion is not None else EgoMotion(average,0.,0.,0.)
 
 
 def _validate_pair(observation: CameraSnapshot, reference: CameraSnapshot) -> None:

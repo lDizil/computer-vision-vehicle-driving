@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import importlib
+import json
 from math import isfinite
 from numbers import Real
 import os
@@ -10,7 +11,7 @@ from re import fullmatch
 import sys
 from time import monotonic, sleep
 
-from carla_wire import RawObservation, read_observation, stop_reply, write_reply
+from carla_wire import RawObservation, lease_reply, read_observation, stop_reply, write_reply
 
 
 _IDENTIFIER = r'[A-Za-z_][A-Za-z0-9_]*'
@@ -18,6 +19,10 @@ _FACTORY_REFERENCE = _IDENTIFIER + r'(?:\.' + _IDENTIFIER + r')*:' + _IDENTIFIER
 _MAX_LOCAL_FRAME_S = 30.
 _MAX_PAUSED_WAIT_S = 8.
 _POLL_S = .002
+SLOW_MODES = ('fast', 'timed', 'forward')
+_FORWARD_MAX_BUDGET = 1.
+_FORWARD_MAX_AGE = 6.
+_REACTION_LEAD = .5
 
 
 def load_object_time(factory_reference):
@@ -50,10 +55,13 @@ class BenchFrameWorker:
 
     def __init__(self, backend, *, session, rear_axle_in_actor_ue_m, pinhole_verified,
                  limits, reply_budget_s, slow_budget_s, same_frame_wait_s=0.,
-                 paused_simulator=False, steering_profile=None):
+                 paused_simulator=False, steering_profile=None, slow_mode='timed'):
         from carla_adapter import SensorHistory
         from carla_steering import SimulatorSteeringProfile
+        from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
+        from hybrid_drive.experiments.live_forward_session import LiveForwardSession
         from hybrid_drive.experiments.live_timed_session import LiveObjectTimeSession
+        from hybrid_drive.safety.arbiter import SafetyArbiter
         from hybrid_drive.safety.kinematics import KinematicLimits
 
         if not isinstance(limits,KinematicLimits):
@@ -69,20 +77,45 @@ class BenchFrameWorker:
             raise ValueError('Waiting for Slow requires explicitly paused simulator time')
         if self._wait>min(self._reply_budget,self._slow_budget):
             raise ValueError('Same-frame wait is limited by the local frame and Slow budgets')
+        if slow_mode not in SLOW_MODES or (slow_mode!='timed' and (self._wait or paused_simulator)):
+            raise ValueError('Only the timed mode may use same-frame waits')
+        if slow_mode=='forward' and (self._reply_budget>_FORWARD_MAX_BUDGET or self._slow_budget>_FORWARD_MAX_AGE):
+            raise ValueError('Forward mode needs a bounded frame deadline (up to 1s) and forecast age (up to 6s)')
         self._limits, self._steering = limits, steering_profile
+        self._mode, self._backend = slow_mode, _object_time(backend)
         self._history = SensorHistory(session=session,rear_axle_in_actor_ue_m=rear_axle_in_actor_ue_m,
                                       pinhole_verified=pinhole_verified)
-        self._session = LiveObjectTimeSession(_object_time(backend),slow_budget_s=self._slow_budget,clock=monotonic)
+        self._arbiter = SafetyArbiter(_LIMITS,_BRAKING)
+        if slow_mode=='timed':
+            self._session = LiveObjectTimeSession(self._backend,slow_budget_s=self._slow_budget,clock=monotonic)
+        elif slow_mode=='forward':
+            # The parent promises no more than this total wall budget after
+            # capture. Reserve all of it in addition to the useful lead.
+            self._session = LiveForwardSession(self._backend,epoch_id=session,max_wall_age_s=self._slow_budget,
+                                               minimum_lead_s=_REACTION_LEAD+self._reply_budget,
+                                               enable_camera_reobservation=True)
+        else:
+            self._session = None
         self._closed = False
+        self.last_frame_trace = None
 
     def handle(self, packet):
-        from carla_adapter import BoundDecision, translate_control
 
         if self._closed:
             raise RuntimeError('The frame worker has been closed')
         if not isinstance(packet,RawObservation):
             raise TypeError('Expected a complete verified camera packet')
         opened = monotonic()
+        summary = {'mode': self._mode, 'session':packet.stamp.session, 'frame':packet.stamp.frame,
+                   'sim_us':packet.stamp.sim_us, 'source_sha256':packet.sha256}
+        reply = self._handle(packet,opened,summary)
+        self.last_frame_trace = summary | {'status':reply.status,'control':reply.control,
+                                           'worker_wall_s':monotonic()-opened}
+        return reply
+
+    def _handle(self,packet,opened,summary):
+        from carla_adapter import BoundDecision, translate_control
+
         deadline = opened+self._reply_budget
         stamp, digest = packet.stamp, packet.sha256
 
@@ -94,32 +127,99 @@ class BenchFrameWorker:
         try:
             pair = self._history.accept(packet)
         except ValueError:
+            if self._mode=='forward':
+                self._session.discard()
             return stop('stale_frame')  # SensorHistory did not admit this capture.
 
         sim_s = stamp.sim_us/1e6
         current, previous = pair.current,pair.previous
         try:
             if previous is None or monotonic()>=deadline:
-                self._session.poll(now_sim_s=sim_s)  # Revoke any previously used epoch even during warmup.
+                if self._mode=='timed':
+                    self._session.poll(now_sim_s=sim_s)
+                elif self._mode=='forward':
+                    self._session.discard()
+                summary['worker_status']='missing_history' if previous is None else 'frame_budget_exhausted'
                 return stop('no_decision')
-            instant = self._session.advance(previous.low,current.low,previous.high,current.high)
-            selected = self._current_decision(instant,sim_s,deadline)
+            selected,fast = self._choose(previous,current,sim_s,deadline,summary)
             if selected is None:
                 return stop('stale_plan')
+            def translate(choice):
+                return translate_control(current,choice.plan,BoundDecision.for_frame(current,choice.arbitration),
+                                         opened_s=opened,now_s=monotonic(),deadline_s=deadline,limits=self._limits,
+                                         steering_profile=self._steering)
+
+            expires=None
+            chosen_id=None
             if selected.arbitration is None:
-                return stop('inadmissible' if selected.no_plan_reason=='no_supported_path' else 'no_decision')
-            now = monotonic()
-            if now>=deadline:
-                return stop('deadline_expired')
-            reply = translate_control(current,selected.plan,BoundDecision.for_frame(current,selected.arbitration),
-                                      opened_s=opened,now_s=now,deadline_s=deadline,limits=self._limits,
-                                      steering_profile=self._steering)
+                summary['no_plan_reason']=selected.no_plan_reason
+                if selected.no_plan_reason!='no_supported_path':
+                    return stop('no_decision')
+                reply=stop('inadmissible')
+                expires=selected.certificate_deadline_monotonic_s
+                if expires is None:
+                    return stop('no_decision')
+            else:
+                reply=translate(selected)
+                chosen_id=selected.arbitration.selection.candidate_id if reply.status=='candidate' else None
+                used=selected.arbitration.slow
+                summary['slow_disposition']=used.disposition.value
+                if used.used:
+                    expires=used.request.deadline_monotonic_s
+
+            if expires is not None:
+                if fast is None or fast.arbitration is None:
+                    return stop('no_decision')
+                fallback=translate(fast)
+                fallback_id=fast.arbitration.selection.candidate_id if fallback.status=='candidate' else None
+                if monotonic()>=expires:
+                    summary['retired_slow']='expired_before_worker_reply'
+                    summary['slow_disposition']=fast.arbitration.slow.disposition.value
+                    chosen_id,reply=fallback_id,fallback
+                else:
+                    reply=lease_reply(reply,fallback,expires_s=expires,allow_steering=self._steering is not None)
+                    if reply.lease is not None:
+                        summary['lease']={'expires_s':expires,'status':fallback.status,'control':fallback.control,
+                                          'selected_id':fallback_id}
+            summary['plan_sha256']=selected.plan.candidates_hash
+            summary['selected_id']=chosen_id
         except Exception as exc:
             # A decoder-valid frame can safely get an attributable stop. No
             # old plan or exception value is serialized to the control stream.
             print('Frame worker refused a frame: '+type(exc).__name__,file=sys.stderr)
             return stop('no_decision')
-        return stop('deadline_expired') if monotonic()>=deadline else reply
+        if monotonic()>=deadline:
+            summary['selected_id']=None
+            return stop('deadline_expired')
+        return reply
+
+    def _choose(self,previous,current,sim_s,deadline,summary):
+        from hybrid_drive.experiments.live_hybrid import OutOfPlanningEnvelope
+        from hybrid_drive.experiments.live_timed_session import LiveFrameDecision
+
+        pair=(previous.low,current.low,previous.high,current.high)
+        if self._mode=='fast':
+            try:
+                ready=self._backend.prepare_fast(*pair[:2])
+            except OutOfPlanningEnvelope:
+                answer=LiveFrameDecision(None,None,'fast_only','outside_fast_envelope')
+            else:
+                verdict=self._arbiter.decide(ready.plan,ready.motion,now_monotonic_s=monotonic(),now_sim_s=sim_s)
+                answer=LiveFrameDecision(ready.plan,verdict,'fast_only')
+            summary['worker_status']=answer.worker_status
+            return answer,answer
+        if self._mode=='forward':
+            step=self._session.advance(*pair,epoch_id=current.stamp.session)
+            summary['worker_status']=step.last_worker_status
+            summary['forward_disposition']=step.advisory.disposition if step.advisory else None
+            summary['worker_busy']=step.worker_busy
+            return (LiveFrameDecision(step.plan,step.arbitration,step.last_worker_status),
+                    LiveFrameDecision(step.plan,step.fast_arbitration,'fast_fallback'))
+
+        fast=self._session.advance(*pair)
+        answer=self._current_decision(fast,sim_s,deadline)
+        summary['worker_status']=answer.worker_status if answer else 'stale_plan'
+        return answer,fast
 
     def _current_decision(self, instant, sim_s, deadline):
         from hybrid_drive.safety.arbiter import SlowDisposition
@@ -151,7 +251,8 @@ class BenchFrameWorker:
     def close(self):
         if not self._closed:
             self._closed=True
-            self._session.close()
+            if self._session is not None:
+                self._session.close()
 
     def __enter__(self):
         return self
@@ -160,13 +261,15 @@ class BenchFrameWorker:
         self.close()
 
 
-def serve(source, sink, worker):
+def serve(source, sink, worker, *, trace_frames=False):
     while True:
         packet = read_observation(source)
         if packet is None:
             return
         write_reply(sink,worker.handle(packet))
         sink.flush()
+        if trace_frames:
+            print('MV_FRAME_TRACE '+json.dumps(worker.last_frame_trace,sort_keys=True,allow_nan=False),file=sys.stderr,flush=True)
 
 
 def _seconds(value, name, maximum):
@@ -199,6 +302,8 @@ def main(argv=None):
     parser.add_argument('--slow-budget-s',type=float,required=True)
     parser.add_argument('--same-frame-wait-s',type=float,default=0.)
     parser.add_argument('--paused-simulator',action='store_true')
+    parser.add_argument('--slow-mode',choices=SLOW_MODES,default='timed')
+    parser.add_argument('--trace-frames',action='store_true')
     parser.add_argument('--steering-calibration',nargs=4,type=float,metavar=('WHEELBASE_M','MAX_RAD','MIN_MPS','MAX_MPS'))
     args = parser.parse_args(argv)
     with _wire_stdout() as sink:
@@ -213,8 +318,8 @@ def main(argv=None):
                 rear_axle_in_actor_ue_m=tuple(args.rear_axle_in_actor_ue_m),pinhole_verified=args.pinhole_verified,
                 limits=limits,reply_budget_s=args.reply_budget_s,slow_budget_s=args.slow_budget_s,
                 same_frame_wait_s=args.same_frame_wait_s,paused_simulator=args.paused_simulator,
-                steering_profile=steering) as worker:
-            serve(sys.stdin.buffer,sink,worker)
+                steering_profile=steering,slow_mode=args.slow_mode) as worker:
+            serve(sys.stdin.buffer,sink,worker,trace_frames=args.trace_frames)
 
 
 if __name__=='__main__':

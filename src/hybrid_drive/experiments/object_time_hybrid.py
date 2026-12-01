@@ -14,7 +14,7 @@ from hybrid_drive.contracts.slow import SlowRequest
 from hybrid_drive.experiments.anchor_visibility import unresolved_anchor_boxes
 from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS, _decision, CandidateEvidence, replay_plan
 from hybrid_drive.experiments.live_hybrid import OutOfPlanningEnvelope, _same_capture
-from hybrid_drive.fast.metric_bev import past_forward_speed
+from hybrid_drive.fast.metric_bev import observed_planning_motion
 from hybrid_drive.fast.scene_fast_runtime import FastSceneResult
 from hybrid_drive.fast.scene_payload import FastScene
 from hybrid_drive.neural.paired_scene_risk import RiskRequest
@@ -90,14 +90,14 @@ class ObjectTimeHybrid:
         """Produce the immutable plan without initializing the independent observation."""
         if previous.snapshot_id==current.snapshot_id:
             raise ValueError('A capture cannot be its own predecessor')
-        velocity = past_forward_speed(current,previous)
-        if not -.1<=velocity<=60:
+        motion = observed_planning_motion(current,previous)
+        if not -.1<=motion.vx_mps<=60:
             raise OutOfPlanningEnvelope('Forward speed is outside the frozen planning envelope')
         prior_features = self.encoder.encode(previous)
         features, output, _ = route_surround_scene(current,self.encoder,lambda f:self.fast(f,prior_features),lambda *_:None)
         plan = _ordered_plan(output.scene,tuple(output.paired_road.ordered))
         return PreparedObjectTime(previous,current,features,features.feature_maps._version,output,plan,
-                                  EgoMotion(max(0.,velocity),0.,0.,0.))
+                                  replace(motion,vx_mps=max(0.,motion.vx_mps)))
 
     def compare(self, previous: CameraSnapshot, current: CameraSnapshot,
                 independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]], *,

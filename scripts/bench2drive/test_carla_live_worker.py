@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from time import monotonic
 import unittest
+import pytest
 
 from carla_frame_supervisor import FrameSupervisor
 from carla_live_worker import BenchFrameWorker, load_object_time, serve
@@ -139,3 +140,88 @@ class WorkerTest(unittest.TestCase):
 
 if __name__=='__main__':
     unittest.main()
+
+
+def _fixture_forecast_backend():
+    # Script the caller's geometry but use the actual forward arbiter and wire.
+    from dataclasses import replace
+    from types import SimpleNamespace
+    import numpy as np
+    from hybrid_drive.contracts.planning import Candidate
+    from hybrid_drive.contracts.trajectory import Trajectory
+    from hybrid_drive.experiments.camera_reobservation import localized_region
+    from hybrid_drive.experiments.forward_advisory import ForecastEvent, world_track
+    from hybrid_drive.experiments.forward_risk import ForecastComputation
+    from hybrid_drive.fast.forecast_proposals import ForecastObject
+    from hybrid_drive.fast.scene_payload import FastScene, RoadEvidence, SceneGrid
+
+    grid=SceneGrid(-4.,-10.,1.,45,20)
+    road=RoadEvidence(grid,np.ones((45,20)),np.zeros((45,20)),np.ones((45,20),dtype=bool))
+
+    class ForwardBackend(ScriptedHybrid):
+        def prepare_fast(self, previous, current):
+            base=super().prepare_fast(previous,current)
+            brake=Candidate('brake',Trajectory([[x,0.,0.] for x in (2.625,4.5,5.625,6.,6.)],.5))
+            plan=replace(base.plan,candidates=(base.plan.candidates[0],brake))
+            obj=ForecastObject('seen',(18.-current.ego_to_world[0,3],0.,.85),(1.6,1.5,1.7),0.,(0.,0.),.9)
+            scene=FastScene(current.snapshot_id,current.content_sha256,current.ref_time_us,(obj,),plan,road)
+            scores={c.candidate_id:SimpleNamespace(offroad_samples=0,unknown_samples=0,first_offroad_s=None)
+                    for c in plan.candidates}
+            result=SimpleNamespace(scene=scene,paired_road=SimpleNamespace(assessments=scores,comparisons=()))
+            return replace(base,plan=plan,forecast=result)
+
+        def produce(self, ready, previous_high, current_high):
+            z,=ready.forecast.scene.boxes
+            pin=localized_region(z,current_high)
+            assert pin is not None
+            event=ForecastEvent(ready.plan.t_ref_s,ready.current.content_sha256,current_high.content_sha256,
+                                ready.plan.candidates_hash,ready.current.rig_id,pin,2.5,2.75,world_track(z,current_high))
+            return ForecastComputation('issued',event,1,True)
+
+    return ForwardBackend()
+
+
+def test_explicit_fast_baseline_does_not_schedule_a_slow_query():
+    model=ScriptedHybrid(wait_event=True)
+    with open_worker(model,slow_mode='fast') as worker:
+        worker.handle(packet())
+        assert worker.handle(packet(11)).control==(0.,0.,0.)
+        assert not model.slow_started.is_set()
+        assert worker.last_frame_trace['worker_status']=='fast_only'
+
+
+def test_forward_mode_translates_only_the_fresh_confirmed_path():
+    model=_fixture_forecast_backend()
+    with open_worker(model,slow_mode='forward',slow_budget_s=6.) as worker:
+        worker._session._estimator.inspect=model.produce
+        worker.handle(packet(0))
+        initial=worker.handle(packet(10))
+        assert initial.control==(0.,0.,0.)
+        worker._session._flight.work.result(timeout=2.)
+        packet_now=packet(20)
+        received=worker.handle(packet_now)
+        assert received.control==(0.,0.,.5), worker.last_frame_trace
+        assert received.source_sha256==packet_now.sha256 and received.stamp==packet_now.stamp
+        assert worker.last_frame_trace['forward_disposition']=='applied_fresh_forecast'
+        assert worker.last_frame_trace['selected_id']=='brake'
+        assert received.lease is not None
+        assert received.lease.fallback_control==(0.,0.,0.)
+
+
+def test_forward_mode_discards_outstanding_advice_on_missing_history():
+    model=_fixture_forecast_backend()
+    with open_worker(model,slow_mode='forward',slow_budget_s=6.) as worker:
+        worker._session._estimator.inspect=model.produce
+        worker.handle(packet(0))
+        assert worker.handle(packet(10)).control==(0.,0.,0.)
+        worker._session._flight.work.result(timeout=2.)
+        assert worker.handle(packet(15)).status=='no_decision'
+        assert worker.handle(packet(20)).control==(0.,0.,0.)
+        assert worker.last_frame_trace['worker_status']=='revoked_capture'
+        assert worker.last_frame_trace['forward_disposition'] is None
+
+
+def test_forward_mode_cannot_wait_or_consume_an_unbounded_parent_deadline():
+    for options in (dict(reply_budget_s=1.1),dict(slow_budget_s=6.1),dict(same_frame_wait_s=.2,paused_simulator=True)):
+        with pytest.raises(ValueError):
+            open_worker(ScriptedHybrid(),slow_mode='forward',**options)

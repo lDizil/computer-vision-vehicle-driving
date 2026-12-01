@@ -22,6 +22,7 @@ class LiveFrameDecision:
     arbitration: ArbitrationDecision | None
     worker_status: str
     no_plan_reason: str | None = None
+    certificate_deadline_monotonic_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -118,7 +119,8 @@ class LiveObjectTimeSession:
             # UNKNOWN_RESULT is reached only after the arbiter has checked
             # freshness and reply identity. The absence is a separate outcome,
             # not a reason to drive the shape-valid Fast fallback candidate.
-            return LiveFrameDecision(ready.plan,None,self._worker_status,'no_supported_path')
+            return LiveFrameDecision(ready.plan,None,self._worker_status,'no_supported_path',
+                                     self._pending.deadline_monotonic_s)
         return LiveFrameDecision(ready.plan,checked,self._worker_status)
 
     def close(self):

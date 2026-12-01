@@ -7,7 +7,7 @@ from math import isfinite
 from numbers import Integral, Real
 from re import fullmatch
 from struct import Struct
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 CAMERA_NAMES = ("CAM_F0", "CAM_L0", "CAM_R0", "CAM_L2", "CAM_R2", "CAM_B0")
@@ -111,25 +111,59 @@ class RawObservation:
 
 
 @dataclass(frozen=True)
+class SlowControlLease:
+    expires_s: float
+    fallback_status: str
+    fallback_control: Tuple[float, ...]
+
+    def __post_init__(self):
+        if not _real(self.expires_s,1e12) or self.expires_s<=0.:
+            raise ValueError("Expected a finite monotonic control expiry")
+        fallback = _validated_control(self.fallback_status,self.fallback_control,True)
+        object.__setattr__(self,"fallback_control",fallback)
+
+
+@dataclass(frozen=True)
 class ControlReply:
     stamp: FrameStamp
     source_sha256: str
     status: str
     control: Tuple[float, ...]  # UE steer, throttle, brake
     allow_steering: InitVar[bool] = False
+    lease: Optional[SlowControlLease] = None
 
     def __post_init__(self, allow_steering):
         if not isinstance(self.stamp, FrameStamp) or not _digest(self.source_sha256):
             raise ValueError("Missing reply binding to the raw request")
-        if type(self.status) is not str or self.status not in _STATUS:
-            raise ValueError("Invalid simulator controller disposition")
-        steer, throttle, brake = _numbers(self.control, 3, 1.)
-        if (type(allow_steering) is not bool or (steer != 0 and not allow_steering) or throttle < 0 or brake < 0
-                or (throttle > 0 and brake > 0)):
-            raise ValueError("Simulator command exceeds the enabled controller scope")
-        if self.status != "candidate" and (steer, throttle, brake) != _STOP:
-            raise ValueError("Non-candidate output must use the explicit simulator stop command")
-        object.__setattr__(self, "control", (steer, throttle, brake))
+        command = _validated_control(self.status,self.control,allow_steering)
+        object.__setattr__(self,"control",command)
+        if self.lease is not None:
+            if not isinstance(self.lease,SlowControlLease):
+                raise ValueError("Expected a typed Slow permission")
+            _validated_control(self.lease.fallback_status,self.lease.fallback_control,allow_steering)
+
+
+def _validated_control(status,control,allow_steering):
+    if type(status) is not str or status not in _STATUS:
+        raise ValueError("Invalid simulator controller disposition")
+    steer,throttle,brake=_numbers(control,3,1.)
+    if (type(allow_steering) is not bool or (steer!=0 and not allow_steering) or throttle<0 or brake<0
+            or (throttle>0 and brake>0)):
+        raise ValueError("Simulator command exceeds the enabled controller scope")
+    if status!="candidate" and (steer,throttle,brake)!=_STOP:
+        raise ValueError("Non-candidate output must use the explicit simulator stop command")
+    return steer,throttle,brake
+
+
+def lease_reply(primary, fallback, *, expires_s, allow_steering=False):
+    if ((primary.stamp,primary.source_sha256)!=(fallback.stamp,fallback.source_sha256)
+            or primary.lease is not None or fallback.lease is not None):
+        raise ValueError("Both choices must bind the same current observation")
+    if (primary.status,primary.control)==(fallback.status,fallback.control):
+        return primary
+    lease=SlowControlLease(expires_s,fallback.status,fallback.control)
+    return ControlReply(primary.stamp,primary.source_sha256,primary.status,primary.control,
+                        lease=lease,allow_steering=allow_steering)
 
 
 def pack_sensors(camera_data, *, session, frame, game_time_s, navigation):
@@ -189,19 +223,28 @@ def write_reply(stream, reply):
         raise ValueError("Expected a typed simulator controller reply")
     header = _stamp_dict(reply.stamp)
     header.update(status=reply.status, source_sha256=reply.source_sha256, control=reply.control)
+    if reply.lease is not None:
+        header["lease"]={"expires_s":reply.lease.expires_s,"fallback_status":reply.lease.fallback_status,
+                         "fallback_control":reply.lease.fallback_control}
     header["sha256"] = sha256(_canonical(header)).hexdigest()
     _write_header(stream, _REPLY_MAGIC, header)
 
 
 def read_reply(stream, *, allow_steering=False):
-    header = _read_header(stream, _REPLY_MAGIC, _REPLY_KEYS)
+    header = _read_header(stream,_REPLY_MAGIC,_REPLY_KEYS,optional_keys={"lease"})
     if header is None:
         return None
     digest = header.pop("sha256")
     if not _digest(digest) or sha256(_canonical(header)).hexdigest() != digest:
         raise ValueError("Simulator control reply failed SHA-256 verification")
-    return ControlReply(_stamp(header), header["source_sha256"], header["status"], header["control"],
-                        allow_steering=allow_steering)
+    lease=None
+    if "lease" in header:
+        body=header["lease"]
+        if type(body) is not dict or set(body)!={"expires_s","fallback_status","fallback_control"}:
+            raise ValueError("Malformed Slow permission in simulator reply")
+        lease=SlowControlLease(**body)
+    return ControlReply(_stamp(header),header["source_sha256"],header["status"],header["control"],
+                        allow_steering=allow_steering,lease=lease)
 
 
 def stop_reply(stamp, source_sha256, status):
@@ -220,8 +263,14 @@ def resolve_reply(stamp, source_sha256, reply, *, received_s, deadline_s, allow_
         return stop_reply(stamp, source_sha256, "no_decision")
     if reply.stamp != stamp or reply.source_sha256 != source_sha256:
         return stop_reply(stamp, source_sha256, "stale_frame")
-    if reply.control[0] != 0. and allow_steering is not True:
-        return stop_reply(stamp, source_sha256, "controller_scope")
+    lease=reply.lease
+    if lease is not None and received_s>=lease.expires_s:
+        if lease.fallback_control[0]!=0. and allow_steering is not True:
+            return stop_reply(stamp,source_sha256,"controller_scope")
+        return ControlReply(stamp,source_sha256,lease.fallback_status,lease.fallback_control,
+                            allow_steering=allow_steering)
+    if reply.control[0]!=0. and allow_steering is not True:
+        return stop_reply(stamp,source_sha256,"controller_scope")
     return reply
 
 
@@ -270,7 +319,7 @@ def _write_header(stream, magic, header):
     _write_all(stream, raw)
 
 
-def _read_header(stream, magic, keys):
+def _read_header(stream, magic, keys, *, optional_keys=frozenset()):
     head = _read_exact(stream, _PREFIX.size, optional=True)
     if head is None:
         return None
@@ -282,7 +331,7 @@ def _read_header(stream, magic, keys):
                            parse_constant=_reject_constant)
     except RecursionError as exc:
         raise ValueError("Nested wire header exceeds the parser bound") from exc
-    if type(value) is not dict or set(value) != keys:
+    if type(value) is not dict or not keys<=set(value)<=keys|optional_keys:
         raise ValueError("Invalid frame header fields")
     return value
 

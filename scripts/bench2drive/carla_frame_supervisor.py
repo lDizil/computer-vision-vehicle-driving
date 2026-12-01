@@ -2,6 +2,7 @@
 
 import os
 import selectors
+import stat
 import subprocess
 from math import isfinite
 from numbers import Real
@@ -23,19 +24,26 @@ class FrameSupervisor:
     A fresh instance is required for a different session or replacement worker.
     """
 
-    def __init__(self, argv, *, allow_steering=False, cwd=None, env=None):
+    def __init__(self, argv, *, allow_steering=False, cwd=None, env=None, stderr_file=None):
         if os.name != 'posix':
             raise RuntimeError('The frame supervisor needs selectable POSIX pipes')
         if type(allow_steering) is not bool:
             raise ValueError('Specify steering permission explicitly as a boolean')
         if type(argv) not in (tuple, list) or not argv or not all(type(v) is str and v for v in argv):
             raise ValueError('Provide an explicit local worker argv, not a shell command')
+        if stderr_file is not None:
+            try:
+                regular = stat.S_ISREG(os.fstat(stderr_file.fileno()).st_mode)
+            except (AttributeError, OSError, TypeError, ValueError):
+                regular = False
+            if not regular:
+                raise ValueError('Worker diagnostics require a regular output file, not a blocking pipe')
         self._guard = Lock()
         self._allow_steering = allow_steering
         self._last_stamp = None
         self._retired_reason = None
         self._worker = subprocess.Popen(tuple(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, bufsize=0, close_fds=True, shell=False,
+                                        stderr=subprocess.DEVNULL if stderr_file is None else stderr_file, bufsize=0, close_fds=True, shell=False,
                                         cwd=cwd, env=env)
         try:
             for pipe in (self._worker.stdin, self._worker.stdout):
@@ -97,10 +105,12 @@ class FrameSupervisor:
                 self._retire('foreign_reply')
             elif ended:
                 self._retire('worker_eof')
-            if monotonic() > deadline:
+            delivered=monotonic()
+            if delivered>deadline:
                 self._retire('reply_deadline')
-                return stop_reply(stamp, digest, 'deadline_expired')
-            return result
+                return stop_reply(stamp,digest,'deadline_expired')
+            return resolve_reply(stamp,digest,result,received_s=delivered,deadline_s=deadline,
+                                 allow_steering=self._allow_steering)
         except _FrameDeadline as exc:
             self._retire(exc.phase + '_deadline')
             return stop_reply(stamp, digest, 'deadline_expired')

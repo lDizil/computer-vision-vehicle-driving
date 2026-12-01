@@ -24,6 +24,7 @@ class ForwardFrameDecision:
     advisory: AdviceReview | None
     last_worker_status: str
     worker_busy: bool
+    fast_arbitration: ArbitrationDecision | None = None
 
 
 @dataclass(frozen=True)
@@ -44,16 +45,19 @@ class LiveForwardSession:
     """
 
     def __init__(self,model: ObjectTimeHybrid,*,epoch_id: str,max_wall_age_s: float=6.,
-                 clock: Callable[[],float]=monotonic,enable_camera_reobservation: bool=False):
+                 clock: Callable[[],float]=monotonic,enable_camera_reobservation: bool=False,
+                 minimum_lead_s: float=.5):
         age=finite_real(max_wall_age_s,'maximum forecast age')
-        if age<=0.:
-            raise ValueError('A positive forecast deadline is required')
+        lead=finite_real(minimum_lead_s,'minimum useful lead')
+        if age<=0. or lead<=0.:
+            raise ValueError('Forecast age and minimum lead must be positive')
         if type(enable_camera_reobservation) is not bool:
             raise ValueError('Camera reobservation must be enabled explicitly')
         self._model=model
         self._epoch=identifier(epoch_id,'capture epoch')
         self._estimator=ForwardRiskEstimator(model)
         self._age=age
+        self._lead=lead
         self._clock=clock
         self._arbiter=SafetyArbiter(_LIMITS,_BRAKING)
         self._worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='mv-forward')
@@ -94,16 +98,26 @@ class LiveForwardSession:
         check=None
         if self._publication is not None:
             check=review_forecast(ready,self._publication,epoch_id=self._epoch,clock=self._clock,max_wall_age_s=self._age,
-                                  camera_history=self._observations(current))
+                                  minimum_lead_s=self._lead,camera_history=self._observations(current))
             if check.disposition in ('expired_wall_age','risk_window_too_late','invalid_forecast_clock','expired_during_arbitration'):
                 self._publication=None
-        result=(check.arbitration if check is not None else
-                self._arbiter.decide(ready.plan,ready.motion,now_monotonic_s=now,now_sim_s=ready.plan.t_ref_s))
+        # Keep the identical current Fast decision for the transport to fall
+        # back to if the locally approved advisory expires during translation.
+        fast=(check.arbitration if check is not None and not check.arbitration.slow.used else
+              self._arbiter.decide(ready.plan,ready.motion,now_monotonic_s=now,now_sim_s=ready.plan.t_ref_s))
+        result=check.arbitration if check is not None else fast
         if self._flight is None and self._publication is None:
             self._remember(current,force=True)
             work=self._worker.submit(self._inspect,ready,previous_high,current_high)
             self._flight=_Flight(work,ready,ingress,current_high.content_sha256)
-        return ForwardFrameDecision(ready.plan,result,check,self._status,self._flight is not None)
+        return ForwardFrameDecision(ready.plan,result,check,self._status,self._flight is not None,fast)
+
+    def discard(self):
+        """Revoke advice from before a known missing or invalid observation."""
+        if self._closed:
+            raise RuntimeError('The forward session is closed')
+        self._revoke_advice()
+        self._status='retired_observation'
 
     def close(self):
         if not self._closed:

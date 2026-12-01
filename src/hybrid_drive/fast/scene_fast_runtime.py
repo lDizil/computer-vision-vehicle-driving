@@ -14,7 +14,7 @@ from safetensors.torch import load_file
 from hybrid_drive.contracts.trajectory import Pose2D
 from hybrid_drive.fast.forecast_proposals import ForecastObject, ForecastProposals, propose_from_forecast
 from hybrid_drive.fast.ground_road_projection import ground_temporal_bev
-from hybrid_drive.fast.metric_bev import BevGrid, past_forward_speed, temporal_bev
+from hybrid_drive.fast.metric_bev import BevGrid, observed_planning_motion, temporal_bev
 from hybrid_drive.fast.metric_forecast import MetricForecastHead, decode_boxes
 from hybrid_drive.fast.pairwise_road_rank import PairwiseRoadRanking, rank_paired_road_candidates
 from hybrid_drive.fast.road_geometry import RoadGeometryHead
@@ -56,13 +56,14 @@ class FrozenSceneFast:
         p=self.road_head(_head_input(ground)).sigmoid()[0].cpu().numpy()
         road=RoadEvidence(self.grid,p[0],p[1],(current_support|prior_support).cpu().numpy())
         snapshot=current.snapshot
-        raw_speed=past_forward_speed(snapshot,previous.snapshot)
+        raw_speed=observed_planning_motion(snapshot,previous.snapshot).vx_mps
         if not -.10 <= raw_speed <= 60:
             raise ValueError("The diagnostic planner does not model reverse or out-of-envelope speeds")
         pose=snapshot.ego_to_world
         base=propose_from_forecast(snapshot.snapshot_id,snapshot.ref_time_us,
                                    Pose2D(float(pose[0,3]),float(pose[1,3]),atan2(pose[1,0],pose[0,0])),
-                                   max(0,raw_speed),boxes)
+                                   max(0,raw_speed),boxes,
+                                   initial_acceleration_mps2=snapshot.motion.ax_mps2 if snapshot.motion else None)
         scene=FastScene(snapshot.snapshot_id,snapshot.content_sha256,snapshot.ref_time_us,boxes,base.plan,road)
         rank=rank_paired_road_candidates(
             scene.plan.candidates,{d.candidate_id:d.first_overlap_s is None for d in base.diagnostics},

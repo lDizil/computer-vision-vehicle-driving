@@ -12,7 +12,7 @@ from hybrid_drive.contracts.sensors import CameraSnapshot
 from hybrid_drive.experiments.hybrid_disagreement import bind_independent, replay_disagreement
 from hybrid_drive.experiments.hybrid_metric_policy import decide_with_metric, sampled_actor_evidence
 from hybrid_drive.experiments.hybrid_replay import CandidateEvidence, replay_plan
-from hybrid_drive.fast.metric_bev import past_forward_speed
+from hybrid_drive.fast.metric_bev import observed_planning_motion
 from hybrid_drive.fast.scene_payload import FastScene
 from hybrid_drive.neural.paired_scene_risk import RiskRequest
 from hybrid_drive.neural.surround_features import route_surround_scene
@@ -55,8 +55,8 @@ class LiveHybrid:
     ) -> LiveComparison:
         if previous.snapshot_id == current.snapshot_id:
             raise ValueError("A capture cannot also be its own history")
-        velocity = past_forward_speed(current, previous)
-        if not -.1 <= velocity <= 60:
+        motion = observed_planning_motion(current, previous)
+        if not -.1 <= motion.vx_mps <= 60:
             raise OutOfPlanningEnvelope("Forward speed is outside the frozen planner envelope")
         prior_features = self.encoder.encode(previous)
 
@@ -74,7 +74,7 @@ class LiveHybrid:
         diagnostics = {d.candidate_id:d for d in produced.base.diagnostics}
         evidence = {name:CandidateEvidence(score, diagnostics[name].first_overlap_s, diagnostics[name].min_axis_gap_m)
                     for name,score in zip(order, scores, strict=True)}
-        motion = EgoMotion(max(0., velocity), 0., 0., 0.)
+        motion = replace(motion,vx_mps=max(0.,motion.vx_mps))
         base = replay_plan(plan, motion, evidence)
         peer = None
         audit = None
