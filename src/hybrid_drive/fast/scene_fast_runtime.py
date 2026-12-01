@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
@@ -9,8 +10,9 @@ from math import atan2
 from pathlib import Path
 
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load, load_file
 
+from hybrid_drive.contracts._validation import finite_real
 from hybrid_drive.contracts.trajectory import Pose2D
 from hybrid_drive.fast.forecast_proposals import ForecastObject, ForecastProposals, propose_from_forecast
 from hybrid_drive.fast.ground_road_projection import ground_temporal_bev
@@ -38,6 +40,29 @@ class FastSceneResult:
     onroad_probability: float | None = None
 
 
+@dataclass(frozen=True)
+class ReplacementBoxWeights:
+    """Explicit local experiment artifact. No capture packet can select it."""
+
+    path: Path
+    sha256: str
+    threshold: float
+    log_size_floor: float = -2.8
+
+    def __post_init__(self):
+        if not isinstance(self.path,Path) or not self.path.is_absolute():
+            raise ValueError("Expected an absolute local box-head checkpoint path")
+        if (type(self.sha256) is not str or len(self.sha256)!=64
+                or any(c not in "0123456789abcdef" for c in self.sha256)):
+            raise ValueError("Replacement box-head checkpoint must be pinned")
+        threshold=finite_real(self.threshold,"box objectness threshold")
+        floor=finite_real(self.log_size_floor,"box log dimension floor")
+        if not 0.<threshold<1. or not -3.<=floor<=-1.5:
+            raise ValueError("Expected the calibrated threshold and bounded size decoder")
+        object.__setattr__(self,"threshold",threshold)
+        object.__setattr__(self,"log_size_floor",floor)
+
+
 class FrozenSceneFast:
     """Run the previously measured object and road heads on one camera bundle."""
 
@@ -49,13 +74,31 @@ class FrozenSceneFast:
         road_record=_fit_record(road_fit, ROAD_FIT_SHA)
         self.road_threshold=road_record["arms"]["ground_history"]["thresholds"]["drivable"]
         self.box_head=_load_head(MetricForecastHead(773),box_fit/"vision.safetensors",OBJECT_WEIGHTS_SHA)
+        self.box_threshold=.2
+        self.box_log_size_floor=-1.5
         self.road_head=_load_head(RoadGeometryHead(773),road_fit/"ground_history.safetensors",ROAD_WEIGHTS_SHA)
         self.grid=BevGrid()
+
+    def with_replacement_boxes(self, artifact: ReplacementBoxWeights) -> FrozenSceneFast:
+        """Reuse the pinned road head and leave the original Fast arm unmodified."""
+        if not isinstance(artifact,ReplacementBoxWeights):
+            raise TypeError("Expected a trusted replacement checkpoint contract")
+        state=load(_checked(artifact.path,artifact.sha256,8*1024*1024))
+        if any(value.dtype!=torch.float32 or not torch.isfinite(value).all() for value in state.values()):
+            raise ValueError("Expected a finite float32 box-head state")
+        head=MetricForecastHead(773)
+        head.load_state_dict(state,strict=True)
+        result=copy(self)
+        result.box_head=head.eval().requires_grad_(False)
+        result.box_threshold=artifact.threshold
+        result.box_log_size_floor=artifact.log_size_floor
+        return result
 
     @torch.no_grad()
     def __call__(self,current: SurroundFeatures,previous: SurroundFeatures) -> FastSceneResult:
         value,visible=temporal_bev(current,previous,self.grid)
-        decoded=decode_boxes(self.box_head(_head_input(value)),visible,self.grid,threshold=.2)
+        decoded=decode_boxes(self.box_head(_head_input(value)),visible,self.grid,threshold=self.box_threshold,
+                             log_size_floor=self.box_log_size_floor)
         boxes=tuple(ForecastObject(**asdict(box)) for box in decoded)
         ground,current_support,prior_support=ground_temporal_bev(current,previous,self.grid)
         p=self.road_head(_head_input(ground)).sigmoid()[0].cpu().numpy()
