@@ -211,6 +211,21 @@ def _longitudinal_effort(distance, motion, dt, *, slack):
     return (0., min(-acceleration / 6., 1.))
 
 
+def nonexpanding_slow_control(proposed, fast):
+    """For a straight held step, independent permission is needed to add thrust or release brake.
+
+    This is relative actuator demand, not measured free space or a prediction
+    of stopping distance on another vehicle. Both inputs must issue from the
+    same validated observation; a lack of a baseline does not grant permission.
+    """
+    if (proposed.status!='candidate' or fast.status!='candidate'
+            or (proposed.stamp,proposed.source_sha256)!=(fast.stamp,fast.source_sha256)):
+        return False
+    steer,throttle,brake=proposed.control
+    old_steer,old_throttle,old_brake=fast.control
+    return steer==old_steer==0. and throttle<=old_throttle and brake>=old_brake
+
+
 def _snapshot_pair(packet, rig, rig_id):
     stamp = packet.stamp
     ego_to_world = _S @ _ue_transform(packet.navigation.pose_xyz_rpy_ue) @ _S

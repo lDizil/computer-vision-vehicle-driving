@@ -60,7 +60,8 @@ class BenchFrameWorker:
     def __init__(self, backend, *, session, rear_axle_in_actor_ue_m, pinhole_verified,
                  limits, reply_budget_s, slow_budget_s, same_frame_wait_s=0.,
                  paused_simulator=False, steering_profile=None, slow_mode='timed',
-                 camera_profile='stock', stereo_restart=False, surface_lab_delivery_lag_s=0.):
+                 camera_profile='stock', stereo_restart=False, surface_lab_delivery_lag_s=0.,
+                 limit_slow_forward_effort=False):
         from carla_adapter import SensorHistory
         from carla_steering import SimulatorSteeringProfile
         from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
@@ -87,6 +88,9 @@ class BenchFrameWorker:
             raise ValueError('Stereo restart requires a verified synchronous current-frame diagnostic')
         if slow_mode not in SLOW_MODES or (slow_mode!='timed' and (self._wait or paused_simulator)):
             raise ValueError('Only the timed mode may use same-frame waits')
+        if type(limit_slow_forward_effort) is not bool or (limit_slow_forward_effort and
+                (slow_mode!='timed' or not self._wait or steering_profile is not None or stereo_restart)):
+            raise ValueError('Effort guard requires straight, held, current-frame timed review without restart')
         lag = _seconds(surface_lab_delivery_lag_s,'laboratory advice delivery lag',_FORWARD_MAX_AGE)
         if lag and _SHADOW_MODES.get(slow_mode) not in ('surface','surface-viable','surface-sparse'):
             raise ValueError('A capture-domain delay is only supported by the surface laboratory')
@@ -98,6 +102,7 @@ class BenchFrameWorker:
                                                      or steering_profile is not None):
             raise ValueError('Reframed optics are for the straight local comparisons only')
         self._limits, self._steering = limits, steering_profile
+        self._limit_slow_effort = limit_slow_forward_effort
         self._mode, self._backend = slow_mode, _object_time(backend)
         self._history = SensorHistory(session=session,rear_axle_in_actor_ue_m=rear_axle_in_actor_ue_m,
                                       pinhole_verified=pinhole_verified,camera_profile=camera_profile)
@@ -134,7 +139,7 @@ class BenchFrameWorker:
         return reply
 
     def _handle(self,packet,opened,summary):
-        from carla_adapter import BoundDecision, translate_control
+        from carla_adapter import BoundDecision, nonexpanding_slow_control, translate_control
 
         deadline = opened+self._reply_budget
         stamp, digest = packet.stamp, packet.sha256
@@ -216,6 +221,13 @@ class BenchFrameWorker:
                     fallback_slow=fast.arbitration.slow.disposition.value
                 if monotonic()>=expires:
                     summary['retired_slow']='expired_before_worker_reply'
+                    summary['slow_disposition']=fallback_slow
+                    chosen_id,reply=fallback_id,fallback
+                elif (self._limit_slow_effort and selected.arbitration is not None
+                      and not nonexpanding_slow_control(reply,fallback)):
+                    summary['effort_guard']={'reason':'independent_forward_clearance_not_established',
+                                             'proposal_id':selected.arbitration.selection.candidate_id,
+                                             'proposed_control':reply.control,'fast_control':fallback.control}
                     summary['slow_disposition']=fallback_slow
                     chosen_id,reply=fallback_id,fallback
                 else:
@@ -363,6 +375,7 @@ def main(argv=None):
                         help='hold a successful surface forecast until at least this capture-domain age')
     parser.add_argument('--camera-profile',choices=LOCAL_CAMERA_PROFILES,default='stock')
     parser.add_argument('--stereo-restart',action='store_true')
+    parser.add_argument('--limit-slow-forward-effort',action='store_true')
     parser.add_argument('--trace-frames',action='store_true')
     parser.add_argument('--steering-calibration',nargs=4,type=float,metavar=('WHEELBASE_M','MAX_RAD','MIN_MPS','MAX_MPS'))
     args = parser.parse_args(argv)
@@ -380,7 +393,8 @@ def main(argv=None):
                 same_frame_wait_s=args.same_frame_wait_s,paused_simulator=args.paused_simulator,
                 steering_profile=steering,slow_mode=args.slow_mode,
                 camera_profile=args.camera_profile,stereo_restart=args.stereo_restart,
-                surface_lab_delivery_lag_s=args.surface_lab_delivery_lag_s) as worker:
+                surface_lab_delivery_lag_s=args.surface_lab_delivery_lag_s,
+                limit_slow_forward_effort=args.limit_slow_forward_effort) as worker:
             serve(sys.stdin.buffer,sink,worker,trace_frames=args.trace_frames)
 
 

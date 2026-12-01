@@ -11,6 +11,7 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from carla_adapter import nonexpanding_slow_control
 from carla_navfix import GPS, IMU, SPEED, PlanarNavFixProducer
 from carla_wire import CAMERA_BYTES, CAMERA_NAMES, CAMERA_SHAPE, ControlReply, FrameStamp, matches_fixed_tick_grid
 
@@ -69,6 +70,7 @@ class Recorder:
         self.now = 10.
         self.delay = 0.
         self.wrong_digest = False
+        self.allow_candidate = True
 
     def clock(self):
         return self.now
@@ -76,6 +78,8 @@ class Recorder:
     def exchange(self, packet, *, deadline_s):
         self.sent.append((packet, deadline_s))
         self.now += self.delay
+        if not self.allow_candidate:
+            return ControlReply(packet.stamp,packet.sha256,'no_decision',(0.,0.,1.))
         return ControlReply(packet.stamp, '0' * 64 if self.wrong_digest else packet.sha256,
                             'candidate', (-.25, .4, 0.), allow_steering=True)
 
@@ -84,11 +88,12 @@ class Recorder:
 
 
 class SensorControlTest(unittest.TestCase):
-    def make_loop(self, *, allow_steering=True):
+    def make_loop(self, *, allow_steering=True, observation_stride_ticks=1):
         supervisor = Recorder()
         nav = PlanarNavFixProducer(session='fixture', rear_axle_in_actor_ue_m=_AXLE, planar_verified=True)
         loop = adapter.SensorControlLoop(nav, supervisor, startup_budget_s=1., frame_budget_s=.1,
-                                         allow_steering=allow_steering, clock=supervisor.clock)
+                                         allow_steering=allow_steering, clock=supervisor.clock,
+                                         observation_stride_ticks=observation_stride_ticks)
         self.addCleanup(loop.close)
         return loop, supervisor
 
@@ -148,6 +153,101 @@ class SensorControlTest(unittest.TestCase):
         loop.step(bundle(20, .05), 20, .05)
         self.assertEqual(loop.step(bundle(21, .1), 21, .1), ('controller_scope', (0., 0., 1.)))
 
+    def test_sample_and_hold_has_an_exact_end_tick_and_cannot_extend_a_stopped_or_invalid_choice(self):
+        loop, supervisor = self.make_loop(observation_stride_ticks=10)
+        expected = 0
+        for i in range(23):
+            frame, seconds = 1000+i, (i+1)*.05
+            data=bundle(frame,seconds)
+            if i>=11:
+                supervisor.allow_candidate=False
+            status, control=loop.step(data,frame,seconds)
+            if i in (1,11,21):
+                expected+=1
+                self.assertEqual(supervisor.sent[-1][0].stamp.frame,frame)
+            self.assertEqual(len(supervisor.sent),expected)
+            if i==0:
+                self.assertEqual((status,control),('nav_warmup',(0.,0.,1.)))
+            elif i==1:
+                self.assertEqual((status,control),('candidate',(-.25,.4,0.)))
+            elif 2<=i<=10:
+                self.assertEqual((status,control),('held_candidate',(-.25,.4,0.)))
+            else:
+                self.assertEqual((status,control),('no_decision' if i in (11,21) else 'held_brake',(0.,0.,1.)))
+        self.assertEqual([x[0].stamp.sim_us for x in supervisor.sent],[100_000,600_000,1_100_000])
+
+    def test_no_sample_tick_still_validates_every_camera_and_navigation(self):
+        for kind in ('bad_pixels','stale_frame','bad_nav'):
+            with self.subTest(kind=kind):
+                loop, supervisor = self.make_loop(observation_stride_ticks=10)
+                loop.step(bundle(20,.05),20,.05)
+                loop.step(bundle(21,.10),21,.10)
+                items=bundle(22,.15)
+                if kind=='bad_pixels':
+                    items[CAMERA_NAMES[0]]=(22,bytes(4))
+                elif kind=='stale_frame':
+                    items[CAMERA_NAMES[0]]=(21,_PIXELS)
+                else:
+                    items[SPEED]=(22,{'speed':float('nan')})
+                with self.assertRaises((ValueError,RuntimeError)):
+                    loop.step(items,22,.15)
+                self.assertEqual(len(supervisor.sent),1)
+                with self.assertRaisesRegex(RuntimeError,'episode has ended'):
+                    loop.step(bundle(23,.20),23,.20)
+
+    def test_bad_reply_on_next_sample_does_not_extend_prior_actuation(self):
+        loop, supervisor = self.make_loop(observation_stride_ticks=10)
+        for i in range(11):
+            frame, seconds = 100+i, (i+1)*.05
+            loop.step(bundle(frame,seconds),frame,seconds)
+        supervisor.wrong_digest = True
+        with self.assertRaisesRegex(RuntimeError,'Frame control refused: stale_frame'):
+            loop.step(bundle(111,.60),111,.60)
+        self.assertEqual(len(supervisor.sent),2)
+        with self.assertRaisesRegex(RuntimeError,'episode has ended'):
+            loop.step(bundle(112,.65),112,.65)
+
+    def test_effort_comparison_is_same_frame_and_not_a_candidate_name_heuristic(self):
+        stamp=FrameStamp('exposure',7,350_000)
+        def candidate(throttle,brake,*,digest='1'*64,steer=0.):
+            return ControlReply(stamp,digest,'candidate',(steer,throttle,brake),allow_steering=True)
+
+        moving=candidate(.1,0.)
+        braking=candidate(0.,.4)
+        assert nonexpanding_slow_control(candidate(.05,0.),moving)
+        assert nonexpanding_slow_control(candidate(0.,.5),braking)
+        assert not nonexpanding_slow_control(candidate(.2,0.),moving)
+        assert not nonexpanding_slow_control(candidate(0.,.3),braking)  # releasing brake also increases effort
+        assert not nonexpanding_slow_control(candidate(0.,.5,digest='2'*64),braking)
+        assert not nonexpanding_slow_control(candidate(0.,.5,steer=.1),braking)
+        assert not nonexpanding_slow_control(candidate(0.,1.),ControlReply(stamp,'1'*64,'no_decision',(0.,0.,1.)))
+
+    def test_native_launch_uses_only_one_declared_bootstrap_and_no_factory_override(self):
+        with TemporaryDirectory() as work:
+            root=Path(work)
+            launcher, manifest, config=(root/n for n in ('native','manifest.json','config.json'))
+            launcher.write_text('#!/bin/sh\nexit 0\n')
+            launcher.chmod(0o700)
+            manifest.write_text('{}')
+            data=dict(project_root=str(_PROJECT),worker_launch={'launcher':str(launcher),'manifest':str(manifest)},
+                      rear_axle_in_actor_ue_m=list(_AXLE),planar_verified=True,pinhole_verified=True,
+                      startup_budget_s=10.,frame_budget_s=1.,slow_budget_s=2.,steering_calibration=None,
+                      observation_stride_ticks=10,synchronous_wait_verified=True,slow_mode='forward-zone')
+            config.write_text(json.dumps(data))
+            with patch.object(adapter,'FrameSupervisor') as create:
+                loop=adapter._load_loop(str(config),'native-config')
+                argv=create.call_args[0][0]
+                env=create.call_args[1]['env']
+            self.addCleanup(loop.close)
+            self.assertEqual(argv[:4],[str(launcher),'--worker','--manifest',str(manifest)])
+            self.assertNotIn('--factory',argv)
+            self.assertEqual(set(env),{'PATH','LC_ALL','PYTHONDONTWRITEBYTECODE'})
+            self.assertEqual(argv[argv.index('--slow-mode')+1],'forward-zone')
+            for changed in ({'factory':'a:b'},{'synchronous_wait_verified':False},{'observation_stride_ticks':2}):
+                config.write_text(json.dumps(dict(data,**changed)))
+                with self.assertRaises(ValueError):
+                    adapter._load_loop(str(config),'native-config')
+
     def test_float32_game_clock_drift_is_accepted_but_a_missing_tick_is_not(self):
         delta = unpack('f',pack('f',.05))[0]
         first = FrameStamp('long-route',100,123_456)
@@ -190,7 +290,10 @@ class SensorControlTest(unittest.TestCase):
             with self.subTest(wait=wait, mode=mode):
                 self._run_agent(wait, mode)
 
-    def _run_agent(self, wait, mode):
+    def test_effort_guard_still_accepts_a_verified_increase_in_braking(self):
+        self._run_agent(True,'timed',guard=True)
+
+    def _run_agent(self, wait, mode, guard=False):
         config = dict(project_root=str(_PROJECT), worker_python=sys.executable,
                       factory='carla_worker_fixture:visible_veto_fixture',
                       rear_axle_in_actor_ue_m=list(_AXLE), planar_verified=True, pinhole_verified=True,
@@ -200,6 +303,8 @@ class SensorControlTest(unittest.TestCase):
             config.update(same_frame_wait_s=.2, synchronous_wait_verified=True)
         if mode=='forward-zone':
             config.update(slow_mode=mode, frame_budget_s=1.)
+        if guard:
+            config.update(observation_stride_ticks=10,limit_slow_forward_effort=True)
         with TemporaryDirectory() as work:
             path = Path(work) / 'config.json'
             path.write_text(json.dumps(config), encoding='utf-8')
@@ -217,7 +322,9 @@ class SensorControlTest(unittest.TestCase):
                 FixtureClock.frame = frame
                 control = agent.run_step(bundle(frame, seconds), seconds)
                 self.assertEqual((control.steer, control.throttle, control.brake), (0., 0., 1. if idx < 11 else .25 if wait else 0.))
-            self.assertEqual(dict(agent._counts), {'nav_warmup': 1, 'no_decision': 10, 'candidate': 1})
+            expected={'nav_warmup':1,'no_decision':1,'held_brake':9,'candidate':1} if guard else {
+                'nav_warmup':1,'no_decision':10,'candidate':1}
+            self.assertEqual(dict(agent._counts),expected)
             agent.destroy()
 
 

@@ -195,19 +195,28 @@ def lease_reply(primary, fallback, *, expires_s, allow_steering=False):
 
 def pack_sensors(camera_data, *, session, frame, game_time_s, navigation):
     """Convert only the six ordinary RGB tuples returned by the official wrapper."""
-    if type(camera_data) is not dict or set(camera_data) != set(CAMERA_NAMES):
-        raise ValueError("Expected exactly the declared six RGB sensor IDs")
     if not _real(game_time_s, _MAX_EPISODE_US / 10**6) or game_time_s < 0:
         raise ValueError("Invalid upstream GameTime seconds")
     stamp = FrameStamp(session, frame, round(game_time_s * 10**6))
     if not isinstance(navigation, NavFix) or navigation.stamp != stamp:
         raise ValueError("Navigation and camera bundle must bind the same GameTime frame")
-    # Inspect every frame/shape before materializing image buffers.
+    views = _camera_views(camera_data, frame=frame)
+    return RawObservation(navigation, tuple(view.tobytes() for view in views))
+
+
+def validate_camera_frame(camera_data, *, frame):
+    """Check even a non-inference tick, without copying its 34.56 MB of pixels."""
+    _camera_views(camera_data, frame=frame)
+
+
+def _camera_views(camera_data, *, frame):
+    if type(camera_data) is not dict or set(camera_data) != set(CAMERA_NAMES):
+        raise ValueError("Expected exactly the declared six RGB sensor IDs")
     views = []
     for name in CAMERA_NAMES:
         source = camera_data[name]
         if (type(source) is not tuple or len(source) != 2 or not _integer(source[0], 2**53-1)
-                or source[0] != stamp.frame):
+                or source[0] != frame):
             raise ValueError("Mixed, stale or invalid camera frame: " + name)
         try:
             view = memoryview(source[1])
@@ -217,7 +226,7 @@ def pack_sensors(camera_data, *, session, frame, game_time_s, navigation):
                 or view.nbytes != CAMERA_BYTES):
             raise ValueError("Unexpected BGRA dtype, shape or strides: " + name)
         views.append(view)
-    return RawObservation(navigation, tuple(view.tobytes() for view in views))
+    return views
 
 
 def write_observation(stream, packet):

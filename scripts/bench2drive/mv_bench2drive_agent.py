@@ -16,18 +16,25 @@ from srunner.scenariomanager.timer import GameTime
 
 from carla_frame_supervisor import FrameSupervisor
 from carla_navfix import PlanarNavFixProducer, SENSOR_IDS as NAV_IDS
-from carla_wire import CAMERA_NAMES, CAMERA_PROFILES, OVERLAP_LAB_PROFILES, camera_sensor_specs, pack_sensors, resolve_reply
+from carla_wire import (
+    CAMERA_NAMES, CAMERA_PROFILES, OVERLAP_LAB_PROFILES, camera_sensor_specs, pack_sensors, resolve_reply,
+    validate_camera_frame,
+)
 
 
 _ALL_IDS = frozenset(CAMERA_NAMES) | NAV_IDS
 _STOP = (0., 0., 1.)
 _BINDING_FAILURES = frozenset(('stale_frame', 'invalid_timing', 'deadline_expired'))
 _CONFIG_KEYS = frozenset((
-    'project_root', 'worker_python', 'factory',
+    'project_root',
     'rear_axle_in_actor_ue_m', 'planar_verified', 'pinhole_verified', 'steering_calibration',
     'startup_budget_s', 'frame_budget_s', 'slow_budget_s',
 ))
-_OPTIONAL_KEYS = frozenset(('factory_import_root', 'same_frame_wait_s', 'synchronous_wait_verified', 'slow_mode', 'camera_profile', 'stereo_restart'))
+_DIRECT_WORKER_KEYS = frozenset(('worker_python','factory','factory_import_root'))
+_OPTIONAL_KEYS = _DIRECT_WORKER_KEYS | frozenset((
+    'worker_launch', 'observation_stride_ticks', 'same_frame_wait_s', 'synchronous_wait_verified',
+    'slow_mode', 'camera_profile', 'stereo_restart', 'limit_slow_forward_effort',
+))
 
 
 def get_entry_point():
@@ -73,7 +80,9 @@ class MVBench2DriveAgent(AutonomousAgent):
 
 class SensorControlLoop:
     def __init__(self, navigation, supervisor, *, startup_budget_s, frame_budget_s,
-                 allow_steering, clock=monotonic, camera_profile='stock'):
+                 allow_steering, clock=monotonic, camera_profile='stock', observation_stride_ticks=1):
+        if type(observation_stride_ticks) is not int or observation_stride_ticks not in (1,10):
+            raise ValueError('Observation stride must be the full tick stream or a 0.5 s sample-and-hold')
         self.navigation = navigation
         self.camera_profile=camera_profile
         self._supervisor = supervisor
@@ -81,6 +90,8 @@ class SensorControlLoop:
         self._frame_budget = frame_budget_s
         self._allow_steering = allow_steering
         self._clock = clock
+        self._stride = observation_stride_ticks
+        self._latched = None
         self._last_frame = None
         self._first_packet = True
         self._failed = False
@@ -94,6 +105,7 @@ class SensorControlLoop:
             # There is no timeline-reset message on the wire. Abort, rather than pair
             # frames across an omission or use the prior command.
             self._failed = True
+            self._latched = None
             raise
 
     def _step(self, input_data, frame, game_time_s):
@@ -108,17 +120,25 @@ class SensorControlLoop:
                     or not isinstance(item[0], Integral) or item[0] != frame):
                 raise ValueError('Mixed or stale SENSORS frame')
 
+        camera_data = {key: input_data[key] for key in CAMERA_NAMES}
         nav_data = {key: input_data[key] for key in NAV_IDS}
         sample = self.navigation.update(nav_data, frame=frame, game_time_s=game_time_s)
         first_frame = self._last_frame is None
         self._last_frame = frame
         if sample.fix is None:
             if first_frame and sample.reason == 'warming_up':
+                validate_camera_frame(camera_data,frame=frame)
                 return 'nav_warmup', _STOP
             raise RuntimeError('Navigation refused frame: ' + sample.reason)
 
-        packet = pack_sensors({key: input_data[key] for key in CAMERA_NAMES},
-                              session=sample.stamp.session, frame=frame,
+        if self._latched is not None and frame < self._latched[0]:
+            # This is the remainder of an issued actuation, not a transfer of an
+            # old plan to a new frame. No lease is renewed by a held physics tick.
+            validate_camera_frame(camera_data,frame=frame)
+            return self._latched[1], self._latched[2]
+
+        self._latched = None
+        packet = pack_sensors(camera_data, session=sample.stamp.session, frame=frame,
                               game_time_s=game_time_s, navigation=sample.fix)
         deadline = opened + (self._startup_budget if self._first_packet else self._frame_budget)
         self._first_packet = False
@@ -129,10 +149,14 @@ class SensorControlLoop:
                               deadline_s=deadline, allow_steering=self._allow_steering)
         if reply.status in _BINDING_FAILURES:
             raise RuntimeError('Frame control refused: ' + reply.status)
+        if self._stride>1:
+            held_status = 'held_candidate' if reply.status=='candidate' else 'held_brake'
+            self._latched = (frame+self._stride,held_status,reply.control)
         return reply.status, reply.control
 
     def close(self):
         self._failed = True
+        self._latched = None
         self._supervisor.close()
 
 
@@ -151,14 +175,9 @@ def _load_loop(config_path, session):
                                       planar_verified=config['planar_verified'])
     project = Path(config['project_root'])
     worker = project / 'scripts' / 'bench2drive' / 'carla_live_worker.py'
-    python = Path(config['worker_python'])
-    if not (project.is_absolute() and worker.is_file() and python.is_absolute()
-            and python.is_file() and os.access(str(python), os.X_OK)):
-        raise ValueError('Pass absolute paths for the repository and executable worker Python')
-    factory = config['factory']
-    if (type(factory) is not str or len(factory) > 256
-            or not fullmatch(r'[A-Za-z_]\w*(\.[A-Za-z_]\w*)*:[A-Za-z_]\w*', factory, flags=ASCII)):
-        raise ValueError('Pass a trusted local module:factory')
+    if not project.is_absolute() or not worker.is_file():
+        raise ValueError('Pass an absolute repository path with the frame worker')
+    command, search_path = _worker_command(config,project,worker)
     startup, frame, slow = (_budget(config[key], limit) for key, limit in
                             (('startup_budget_s', 300.), ('frame_budget_s', 30.), ('slow_budget_s', 30.)))
     if startup < frame:
@@ -167,8 +186,7 @@ def _load_loop(config_path, session):
     if steering is not None and (type(steering) is not list or len(steering) != 4
                                  or not all(_finite_real(item) for item in steering)):
         raise ValueError('Pass a measured four-value steering profile or null')
-    args = [str(python), '-B', '-u', str(worker), '--factory', factory,
-            '--session', session, '--rear-axle-in-actor-ue-m', *map(str, axle),
+    args = [*command, '--session', session, '--rear-axle-in-actor-ue-m', *map(str, axle),
             '--pinhole-verified', '--reply-budget-s', str(frame), '--slow-budget-s', str(slow)]
     if steering is not None:
         args.extend(('--steering-calibration', *map(str, steering)))
@@ -177,6 +195,9 @@ def _load_loop(config_path, session):
     if (type(sync) is not bool or not _finite_real(same_frame_wait)
             or not 0. <= same_frame_wait <= min(8., frame, slow) or (same_frame_wait and not sync)):
         raise ValueError('Waiting for current Slow requires a verified synchronous tick and bounded wall time')
+    stride = config.get('observation_stride_ticks',1)
+    if type(stride) is not int or stride not in (1,10) or (stride==10 and not sync):
+        raise ValueError('Sample-and-hold requires an explicitly verified synchronous simulator')
     mode = config.get('slow_mode', 'timed')
     if mode not in ('fast','timed','forward','forward-zone') or (mode!='timed' and same_frame_wait):
         raise ValueError('Only an explicit timed mode may use a same-frame wait')
@@ -188,21 +209,55 @@ def _load_loop(config_path, session):
     restart=config.get('stereo_restart',False)
     if camera_profile not in CAMERA_PROFILES or type(restart) is not bool or (restart and not same_frame_wait):
         raise ValueError('Stereo restart requires an explicit camera profile and synchronous wait')
+    effort_guard = config.get('limit_slow_forward_effort',False)
+    if type(effort_guard) is not bool or (effort_guard and
+            (mode!='timed' or not same_frame_wait or steering is not None or restart or stride!=10)):
+        raise ValueError('Effort guard requires the straight 0.5 s sampled current-frame diagnostic')
     args.extend(('--slow-mode',mode,'--camera-profile',camera_profile))
+    if effort_guard:
+        args.append('--limit-slow-forward-effort')
     if restart:
         args.append('--stereo-restart')
     if same_frame_wait:
         args.extend(('--same-frame-wait-s', str(same_frame_wait), '--paused-simulator'))
+    if 'worker_launch' in config:
+        env = {'PATH':'/usr/bin:/bin:/usr/sbin:/sbin','LC_ALL':'C','PYTHONDONTWRITEBYTECODE':'1'}
+    else:
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, search_path)), PYTHONDONTWRITEBYTECODE='1')
+    supervisor = FrameSupervisor(args, allow_steering=steering is not None, cwd=str(project), env=env)
+    return SensorControlLoop(navigation, supervisor, startup_budget_s=startup,
+                             frame_budget_s=frame, allow_steering=steering is not None,camera_profile=camera_profile,
+                             observation_stride_ticks=stride)
+
+
+def _worker_command(config,project,worker):
     search_path = (project / 'src', worker.parent)
+    if 'worker_launch' in config:
+        launch = config['worker_launch']
+        if (_DIRECT_WORKER_KEYS.intersection(config) or type(launch) is not dict
+                or set(launch)!={'launcher','manifest'} or any(type(v) is not str for v in launch.values())):
+            raise ValueError('Choose exactly one trusted launcher/manifest, not an additional direct worker factory')
+        executable, manifest = (Path(launch[k]) for k in ('launcher','manifest'))
+        if not (executable.is_absolute() and executable.is_file() and os.access(str(executable),os.X_OK)
+                and manifest.is_absolute() and manifest.is_file()):
+            raise ValueError('Pass absolute paths for the executable launcher and manifest')
+        return [str(executable),'--worker','--manifest',str(manifest)],search_path
+
+    if not {'worker_python','factory'} <= config.keys():
+        raise ValueError('Expected the direct worker Python and factory, or a trusted native launcher')
+    python = Path(config['worker_python'])
+    if not python.is_absolute() or not python.is_file() or not os.access(str(python),os.X_OK):
+        raise ValueError('Pass the absolute path to the executable worker Python')
+    factory = config['factory']
+    if (type(factory) is not str or len(factory)>256
+            or not fullmatch(r'[A-Za-z_]\w*(\.[A-Za-z_]\w*)*:[A-Za-z_]\w*',factory,flags=ASCII)):
+        raise ValueError('Pass a trusted local module:factory')
     if 'factory_import_root' in config:
         factory_root = Path(config['factory_import_root'])
         if not factory_root.is_absolute() or not factory_root.is_dir():
             raise ValueError('The trusted factory import root must be an absolute local directory')
         search_path += (factory_root,)
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, search_path)), PYTHONDONTWRITEBYTECODE='1')
-    supervisor = FrameSupervisor(args, allow_steering=steering is not None, cwd=str(project), env=env)
-    return SensorControlLoop(navigation, supervisor, startup_budget_s=startup,
-                             frame_budget_s=frame, allow_steering=steering is not None,camera_profile=camera_profile)
+    return [str(python),'-B','-u',str(worker),'--factory',factory],search_path
 
 
 def _finite_real(value):
