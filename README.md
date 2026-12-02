@@ -49,6 +49,7 @@ python -m pytest -q tests/unit/test_trajectory.py tests/unit/test_arbiter.py
 - [Постановка и архитектура проекта](docs/architecture.md)
 - [Структура кода и поток данных](docs/project-structure.md)
 - [Нейросетевое ядро и тензорные интерфейсы](docs/neural-core.md)
+- [Артефакты и восстановление экспериментов](docs/artifacts.md)
 - [Задачи проекта в YouTrack](https://goddev.myjetbrains.com/youtrack/issues/MV)
 
 ## Права
