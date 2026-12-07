@@ -132,6 +132,14 @@ def _geometry_only(ready, fast):
     return replace(fast, selection=selection)
 
 
+@dataclass(frozen=True)
+class _Review:
+    ready: object
+    fast: LiveFrameDecision
+    request: SlowRequest
+    future: object
+
+
 class StudyPolicy:
     def __init__(self, backend, mode, slow_budget_s):
         if mode not in MODES:
@@ -140,8 +148,11 @@ class StudyPolicy:
         self._arbiter = SafetyArbiter(_LIMITS, _BRAKING)
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mv-study-slow') if mode in ('C', 'D') else None
         self._flight = None
+        self._review = None
 
-    def advance(self, pair, *, deadline, wait_s, trace, route_intent=None, input_audit=False):
+    def advance(self, pair, *, deadline, wait_s, trace, route_intent=None, input_audit=False, capture_bank=False,
+                continuous=False):
+        self._review = None
         try:
             ready = self._backend.prepare_fast(*pair[:2])
             if route_intent is not None:
@@ -160,6 +171,12 @@ class StudyPolicy:
         lead = original.selection.candidate_id
         trace.update(fast_candidates_sha256=fast_fingerprint(plan), fast_choice_id=lead,
                      fast_ready_s=monotonic(), trigger='disabled', study_mode=self._mode)
+        if capture_bank:
+            trace.update(plan_reference_pose={'x':plan.reference_pose.x,'y':plan.reference_pose.y,
+                                             'heading':plan.reference_pose.heading},
+                         candidate_poses=[{'candidate_id':c.candidate_id,'interval_s':c.trajectory.interval_s,
+                                           'ego_poses':c.trajectory.poses.tolist()} for c in plan.candidates],
+                         fast_eligible_ids=[a.candidate_id for a in original.selection.assessments if a.report.within_limits])
         evidence = trigger_evidence(ready, lead)
         trace.update(fast_contact_time_s=evidence.fast_contact_time_s, occluded_cells=evidence.occluded_cells,
                      corridor_cells=evidence.corridor_cells)
@@ -189,28 +206,57 @@ class StudyPolicy:
             trace['trigger'] = 'frame_budget_exhausted'
             return fast, fast
         request = SlowRequest(f'{plan.plan_id}-study', plan, started, expires, plan.t_ref_s, TIMED_MODEL_VERSION)
-        flight = self._pool.submit(_inspect, self._backend, ready, pair[2:], request)
+        flight = self._pool.submit(_inspect,self._backend,ready,pair[2:],request,self._mode)
         flight.request_id = request.request_id
         self._flight = flight
+        review = _Review(ready,fast,request,flight)
         trace.update(trigger='launched', slow_request_id=request.request_id,
                      slow_submitted_s=started, slow_deadline_s=expires)
-        # No cross-frame reuse. A continuous callback must not wait here; a
-        # separate paced driver can publish late results as diagnostics only.
+        if continuous:
+            self._review = review
+            return replace(fast,worker_status='slow_pending'),fast
+        selected = self._read_review(review, min(wait_s,max(0.,expires-monotonic())), trace)
+        return selected,fast
+
+    def invalidate_review(self):
+        self._review = None
+
+    def poll_review(self, trace):
+        review = self._review
+        if review is None:
+            return None,'review_inactive'
+        if monotonic() >= review.request.deadline_monotonic_s:
+            self._review = None
+            return None,'review_expired'
+        if not review.future.done():
+            return None,'review_pending'
+        # Exactly one final answer for this source regardless of its contents.
+        self._review = None
+        selected = self._read_review(review,0.,trace)
+        if selected.worker_status != 'slow_changed':
+            return None,selected.worker_status
+        return (selected,review.fast),'slow_changed'
+
+    def _read_review(self, review, wait_s, trace):
+        fast, ready, request = review.fast, review.ready, review.request
+        plan, original = ready.plan, fast.arbitration
+        lead = original.selection.candidate_id
+        expires = request.deadline_monotonic_s
+        trace['slow_request_id'] = request.request_id
         try:
-            advice, started_inference, finished = self._flight.result(timeout=min(wait_s, max(0., expires - monotonic())))
+            advice, started_inference, finished, audit = review.future.result(timeout=wait_s)
         except TimeoutError:
-            return LiveFrameDecision(plan, original, 'slow_wait_expired' if wait_s else 'slow_pending'), fast
+            return replace(fast,worker_status='slow_wait_expired' if wait_s else 'slow_pending')
         except Exception as exc:
             trace['slow_error_type'] = type(exc).__name__
-            return LiveFrameDecision(plan, original, 'worker_error'), fast
+            return replace(fast,worker_status='worker_error')
         trace.update(slow_start_s=started_inference, slow_finished_s=finished, slow_proposed_id=advice.proposed)
         if (advice.request is not request or (advice.eligible and advice.eligible[0] != lead)
                 or (advice.proposed is not None and advice.proposed not in advice.eligible)):
-            return LiveFrameDecision(plan, original, 'slow_plan_mismatch'), fast
-        if monotonic() >= expires:
-            return LiveFrameDecision(plan, original, 'slow_reply_expired'), fast
+            return replace(fast,worker_status='slow_plan_mismatch')
+        if monotonic() >= expires or (self._mode == 'D' and audit is None):
+            return replace(fast,worker_status='slow_reply_expired')
         if self._mode == 'D':
-            audit = advice.grounded()
             trace['safety_veto'] = audit.disposition
             result = audit.result
         else:
@@ -219,12 +265,12 @@ class StudyPolicy:
                      slow_accepted_proposal=result.preferred_candidate_id)
         now = monotonic()
         if now >= expires:
-            return LiveFrameDecision(plan, original, 'slow_reply_expired'), fast
+            return replace(fast,worker_status='slow_reply_expired')
         decision = self._arbiter.decide(plan, ready.motion, now_monotonic_s=now, now_sim_s=plan.t_ref_s,
                                         request=request, result=result, received_at_monotonic_s=finished)
         changed = decision.selection.candidate_id != lead
         return LiveFrameDecision(plan, decision if changed else original,
-                                 'slow_changed' if changed else 'slow_kept_fast'), fast
+                                 'slow_changed' if changed else 'slow_kept_fast')
 
     def _drain_completion_trace(self):
         if self._flight is not None and self._flight.done():
@@ -237,10 +283,12 @@ class StudyPolicy:
             self._pool.shutdown(wait=False, cancel_futures=True)
 
 
-def _inspect(backend, ready, independent_pair, request):
+def _inspect(backend, ready, independent_pair, request, mode):
     started = monotonic()
     advice = backend.advise(ready, lambda: independent_pair, request)
-    return advice, started, monotonic()
+    finished = monotonic()
+    audit = advice.grounded() if mode == 'D' and finished < request.deadline_monotonic_s else None
+    return advice, started, finished, audit
 
 
 def _log_completion(request_id, future):
@@ -249,8 +297,8 @@ def _log_completion(request_id, future):
     elif future.exception() is not None:
         event = {'request_id':request_id,'status':'error','error_type':type(future.exception()).__name__}
     else:
-        advice, started, finished = future.result()
+        advice, started, finished, audit = future.result()
         event = {'request_id':request_id,'status':'returned','start_s':started,'end_s':finished,
-                 'proposed_id':advice.proposed}
+                 'proposed_id':advice.proposed, 'geometry':audit.disposition if audit is not None else None}
     sys.stderr.write('MV_SLOW_COMPLETION ' + json.dumps(event,sort_keys=True,allow_nan=False) + '\n')
     sys.stderr.flush()

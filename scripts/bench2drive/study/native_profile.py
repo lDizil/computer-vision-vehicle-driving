@@ -21,6 +21,7 @@ PINNED_RUNTIME = ('scripts/bench2drive/study/policy.py','scripts/bench2drive/car
                   'scripts/bench2drive/carla_adapter.py','scripts/bench2drive/carla_steering.py',
                   'src/hybrid_drive/experiments/object_time_hybrid.py','src/hybrid_drive/experiments/route_guidance.py',
                   'src/hybrid_drive/neural/scene_bridge.py','src/hybrid_drive/neural/paired_scene_risk.py',
+                  'src/hybrid_drive/neural/pretrained_alignment.py','src/hybrid_drive/neural/surround_features.py',
                   'src/hybrid_drive/experiments/curved_fast.py','src/hybrid_drive/neural/native_scene_backbones.py')
 
 
@@ -59,7 +60,9 @@ def main(argv=None):
     parser.add_argument('--models', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--revision', required=True)
-    parser.add_argument('--linux-candidate',action='store_true',help='explicit Linux-amd64 CPU path; requires bwrap')
+    select = parser.add_mutually_exclusive_group()
+    select.add_argument('--linux-candidate',action='store_true',help='explicit Linux-amd64 CPU path; requires bwrap')
+    select.add_argument('--mac-fast-mps',action='store_true',help='diagnostic: accelerate only DINO through Apple MPS')
     parser.add_argument('--python-read-root', action='append', type=Path, default=[])
     args = parser.parse_args(argv)
     if sys.prefix == sys.base_prefix:
@@ -68,6 +71,8 @@ def main(argv=None):
                   [p.resolve(strict=True) for p in args.python_read_root])
     if args.linux_candidate:
         row['linux_candidate'] = True
+    if args.mac_fast_mps:
+        row['mac_fast_component_mps'] = True
     with args.output.open('x',encoding='utf-8') as file:
         json.dump(row,file,indent=2,sort_keys=True,allow_nan=False)
         file.write('\n')

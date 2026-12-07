@@ -18,6 +18,7 @@ from reactive_wire_world import OBSERVATION_STRIDE_TICKS, REAR_AXLE_IN_ACTOR_UE_
 
 
 CASE_SHIFT = {'clear-exit':0,'occluded-hold':0,'occluded-exit':10}
+FAST_SCREEN = (('clear-exit',0),('occluded-hold',0),*(('occluded-exit',tick) for tick in (-10,-5,0,5,10)))
 PAIRS = ('DA','BA','CA','DC','DB')
 SESSION = 'mv-locked-study-fixture-v1'
 BINDING_FAILURES = ('deadline_expired','stale_frame','invalid_timing')
@@ -30,20 +31,23 @@ def _json(path, content):
         file.write('\n')
 
 
-def _run(scene, mode, launcher, manifest, log, *, audit=False):
+def _run(scene,mode,launcher,manifest,log,*,audit=False,exit_shift=None,capture_bank=False):
+    shift = CASE_SHIFT[scene] if exit_shift is None else exit_shift
     reply_budget, slow_budget, slow_wait = (25.,4.,3.8) if audit else (6.,4.,3.8)
     argv=[str(launcher),'--worker','--manifest',str(manifest),'--session',SESSION,
           '--rear-axle-in-actor-ue-m',*map(str,REAR_AXLE_IN_ACTOR_UE_M),'--pinhole-verified',
           '--reply-budget-s',str(reply_budget),'--slow-budget-s',str(slow_budget),'--study-mode',mode,
           '--same-frame-wait-s',str(slow_wait),'--paused-simulator','--trace-frames']
     if audit:
-        argv.extend(('--study-audit-frame',str(AUDIT_FRAME)))
+        argv.extend(('--study-audit-frame',str(audit)))
+    if capture_bank:
+        argv.append('--study-capture-bank')
     world=OcclusionWireWorld(scene,session=SESSION,approach='long')
     # Identical pre-decision history for every mode. A near-occluded late exit
     # is intentionally a development stress case, not an independent trial.
     world._ego.x_m=-2.5
     world._ego.speed_mps=5.
-    world._approach=replace(world._approach,exit_tick=world._approach.exit_tick+OBSERVATION_STRIDE_TICKS+CASE_SHIFT[scene],
+    world._approach=replace(world._approach,exit_tick=world._approach.exit_tick+OBSERVATION_STRIDE_TICKS+shift,
                             deadline_ticks=world._approach.deadline_ticks+OBSERVATION_STRIDE_TICKS)
     packet = world.observe()
     trace = []
@@ -64,13 +68,18 @@ def _run(scene, mode, launcher, manifest, log, *, audit=False):
                          'session':reply.stamp.session,'frame':reply.stamp.frame,'sim_us':reply.stamp.sim_us,
                          'status':reply.status,'control':reply.control},'exchange_wall_s':received-before,
                      'retired_reason':supervisor.retired_reason,'applied_ticks':0,'next_observation':None}
+                if capture_bank:
+                    row['fork_initial_state'] = {'frame_id':world.ticks,'pose_xyz_rpy_ue':world._ego.pose,
+                        'motion_ue':world._ego.motion,'pedestrian_x_m':world._person_x,'pedestrian_y_m':world._person_y,
+                        'pedestrian_exits':world._is_exit,'exit_tick':world._approach.exit_tick,
+                        'van_lo':world._van.lo,'van_hi':world._van.hi,'contact_before':world._contact_us is not None}
                 trace.append(row)
                 if supervisor.retired_reason is not None or reply.status in BINDING_FAILURES:
                     break
                 row['applied_ticks'] = world.apply_reply(packet,reply)
                 packet = world.observe()
                 row['next_observation'] = _describe(packet)
-                if audit and row['observation']['frame'] == AUDIT_FRAME:
+                if audit and row['observation']['frame']==audit:
                     break
 
     bind_trace(trace,log,'timed')
@@ -87,10 +96,10 @@ def _run(scene, mode, launcher, manifest, log, *, audit=False):
               'slow_veto_refusals':sum(r.get('slow_proposed_id') is not None and r.get('safety_veto')!= 'applied'
                                        and r.get('safety_veto') is not None for r in frames),
               'transport_errors':sum(r['retired_reason'] is not None or r['reply']['status'] in BINDING_FAILURES for r in trace)}
-    return {'scope':'local_lockstep_real_cpu_models_synthetic_rasters', 'scene':scene,'mode':mode,
+    return {'scope':'local_lockstep_real_cpu_models_synthetic_rasters', 'scene':scene,'mode':mode,'seed':0,'exit_shift_ticks':shift,
             'render_hz_physics':20,'input_stride':10,'slow_budget_s':slow_budget,'same_frame_wait_s':slow_wait,
             'manifest_sha256':sha256(manifest.read_bytes()).hexdigest(),'metrics':stats,'counts':counts,
-            'input_audit_only':audit,'trace':trace}
+            'input_audit_only':bool(audit),'input_audit_frame':audit or None,'trace':trace}
 
 
 def _paired(first, second):
@@ -124,6 +133,34 @@ def _timing_diagnostics(row):
             'completed_inside_300ms_as_logged':sum(x<=300. for x in times)}
 
 
+
+def _input_panel(args):
+    frozen=[(scene, frame) for scene in CASE_SHIFT for frame in (20,50,100)]
+    config={'scope':'real_model_input_ablation_synthetic_rasters','selected':frozen,'seed':0,
+            'model_manifest_sha256':sha256(args.manifest.read_bytes()).hexdigest(),
+            'spatial_ablation_note':'side camera direct tokens only; Fast bank and peer can still carry correlated data',
+            'fast_boxes_ablation_note':'direct Fast actor priors only; Fast trajectory/road are unchanged'}
+    _json(args.output/'protocol.json',config)
+    results=[]
+    for scene,frame in frozen:
+        key=f'{scene}-{frame}'
+        trace=_run(scene,'A',args.launcher,args.manifest,args.output/(key+'-worker.log'),audit=frame,capture_bank=True)
+        _json(args.output/(key+'-trace.json'),trace)
+        target=next((x['worker'] for x in trace['trace'] if x['observation']['frame']==frame and x.get('worker')),None)
+        result={'scene':scene,'frame':frame,'source_sha256':target.get('source_sha256') if target else None,
+                'fast_candidates_sha256':target.get('fast_candidates_sha256') if target else None,
+                'arms':target.get('input_ablation') if target else None}
+        results.append(result)
+        print(json.dumps({**result,'arms':None if result['arms'] is None else
+                          {k:v['selected_id'] for k,v in result['arms'].items()}},sort_keys=True),flush=True)
+    _json(args.output/'input-ablation.json',results)
+    rows=[{'scene':r['scene'],'frame':r['frame'],'full':r['arms']['full']['selected_id'] if r['arms'] else None,
+           **{k:r['arms'][k]['selected_id'] if r['arms'] else None for k in ('no_direct_side_rgb','no_fast_boxes','no_independent')}}
+          for r in results]
+    with (args.output/'input-ablation.csv').open('x',encoding='utf-8',newline='') as stream:
+        writer=csv.DictWriter(stream,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     for key in ('launcher','manifest','output'):
@@ -131,24 +168,34 @@ def main(argv=None):
     parser.add_argument('--scenes',nargs='+',choices=OCCLUSION_BRANCHES,default=list(CASE_SHIFT))
     parser.add_argument('--modes',nargs='+',choices=tuple('ABCD'),default=list('ABCD'))
     parser.add_argument('--input-audit',action='store_true')
+    parser.add_argument('--fast-screen',action='store_true',help='seal a fixed Fast-only rendered suite with full candidate receipts')
+    parser.add_argument('--ablation-panel',action='store_true',help='run the separately sealed nine same-bank input audits only')
     args=parser.parse_args(argv)
     args.output.mkdir()
-    protocol={'modes':args.modes,'scenes':{k:CASE_SHIFT[k] for k in args.scenes},'fixture_only':True,
+    if args.ablation_panel:
+        _input_panel(args)
+        return
+    scenarios = FAST_SCREEN if args.fast_screen else tuple((k,CASE_SHIFT[k]) for k in args.scenes)
+    modes = ['A'] if args.fast_screen else args.modes
+    protocol={'modes':modes,'scenes':[{'scene':s,'exit_shift_ticks':n} for s,n in scenarios],'fixture_only':True,
+              'fast_screen':args.fast_screen,
               'input_audit_frame':AUDIT_FRAME if args.input_audit else None,'physical_dt_s':.05,
               'sample_and_hold_ticks':10,'model_manifest_sha256':sha256(args.manifest.read_bytes()).hexdigest(),
               'equipment':platform.platform()}
     _json(args.output/'protocol.json',protocol)
     rows = {}
-    for scene,mode in product(args.scenes,args.modes):
-        stem=f'{scene}-{mode}'
-        row=_run(scene,mode,args.launcher,args.manifest,args.output/(stem+'-worker.log'))
+    for (scene,shift),mode in product(scenarios,modes):
+        key = f'{scene}@{shift:+03}' if args.fast_screen else scene
+        stem=f'{key}-{mode}'
+        row=_run(scene,mode,args.launcher,args.manifest,args.output/(stem+'-worker.log'),
+                 exit_shift=shift,capture_bank=args.fast_screen)
         row['timing_diagnostic'] = _timing_diagnostics(row)
         _json(args.output/(stem+'-trace.json'),row)
-        rows[scene,mode]=row
+        rows[key,mode]=row
         print(scene,mode,row['counts'],row['metrics'],flush=True)
     summary={'runs':[{k:v for k,v in row.items() if k!='trace'} for row in rows.values()],
              'paired':[{'scene':s,'comparison':pair,**_paired(rows[s,pair[1]],rows[s,pair[0]])}
-                       for s,pair in product(args.scenes,PAIRS) if (s,pair[0]) in rows and (s,pair[1]) in rows]}
+                       for s,pair in product(dict.fromkeys(k for k,_ in rows),PAIRS) if (s,pair[0]) in rows and (s,pair[1]) in rows]}
     _json(args.output/'summary.json',summary)
     with (args.output/'runs.csv').open('x',encoding='utf-8',newline='') as stream:
         records = [dict(scene=r['scene'],mode=r['mode'],**r['metrics'],**r['counts']) for r in rows.values()]
@@ -157,7 +204,7 @@ def main(argv=None):
         writer.writerows(records)
     if args.input_audit:
         scene='occluded-exit'
-        row=_run(scene,'A',args.launcher,args.manifest,args.output/'inputs-worker.log',audit=True)
+        row=_run(scene,'A',args.launcher,args.manifest,args.output/'inputs-worker.log',audit=AUDIT_FRAME)
         _json(args.output/'inputs-trace.json',row)
         audit = next((frame['worker']['input_ablation'] for frame in row['trace']
                       if frame['worker'] is not None and 'input_ablation' in frame['worker']),None)

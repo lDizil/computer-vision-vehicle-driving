@@ -233,8 +233,8 @@ class _DinoPatchGrid(nn.Module):
         if (not isinstance(images, Tensor) or images.ndim != 5 or images.shape[0] == 0
                 or images.shape[1:] != (1, 3, _IMAGE_SIZE, _IMAGE_SIZE)):
             raise ValueError("Expected images with shape [B,1,3,224,224]")
-        if images.device.type != "cpu" or images.dtype != torch.float32:
-            raise ValueError("Expected float32 RGB images on CPU")
+        if images.device!=self.mean.device or images.dtype!=torch.float32:
+            raise ValueError("Expected float32 RGB images on the configured model device")
         if not torch.isfinite(images).all() or ((images < 0) | (images > 1)).any():
             raise ValueError("Expected RGB image values in [0,1] before normalization")
         pixels = (images[:, 0] - self.mean) / self.std
@@ -284,13 +284,13 @@ class _PythiaPrefix(nn.Module):
     def _consumed_hidden(self, prefix, consumed_ids):
         if (not isinstance(prefix, Tensor) or prefix.ndim != 3 or min(prefix.shape[:2]) < 1
                 or prefix.shape[2] != self.llm_dim or prefix.dtype != torch.float32
-                or prefix.device.type != "cpu" or not torch.isfinite(prefix).all()):
-            raise ValueError("Expected finite float32 prefix [B,Q,512] on CPU with positive B,Q")
+                or prefix.device!=self._prompt.device or not torch.isfinite(prefix).all()):
+            raise ValueError("Expected finite float32 prefix [B,Q,512] on the configured model device with positive B,Q")
         if (not isinstance(consumed_ids, Tensor) or consumed_ids.ndim != 2
                 or consumed_ids.shape[0] != prefix.shape[0] or consumed_ids.shape[1] == 0
-                or consumed_ids.dtype != torch.long or consumed_ids.device.type != "cpu"
+                or consumed_ids.dtype!=torch.long or consumed_ids.device!=self._prompt.device
                 or ((consumed_ids < 0) | (consumed_ids >= self.vocab_size)).any()):
-            raise ValueError("Expected unpadded in-vocabulary consumed_ids [B,L] on CPU")
+            raise ValueError("Expected unpadded in-vocabulary consumed_ids [B,L] on the configured model device")
         query_count = prefix.shape[1]
         if query_count + consumed_ids.shape[1] > _CONTEXT_SIZE:
             raise ValueError("Pythia prefix and prompt exceed the pinned context size")

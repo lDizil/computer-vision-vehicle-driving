@@ -190,8 +190,13 @@ def _file_reference(spec):
     return {"path": str(path), "sha256": spec["sha256"]}
 
 
-def _validate_smoke_receipt(path):
+def _validate_smoke_receipt(path,*,model_manifest_sha256,calibration):
     receipt = _json(path)
+    if (receipt.get('schema_version')!=1 or receipt.get('scope')!='official_recorder_post_run'
+            or receipt.get('status')!='verified' or receipt.get('model_manifest_sha256')!=model_manifest_sha256
+            or receipt.get('calibration')!=calibration):
+        raise ValueError('Run the recorder verifier on the official smoke with the exact current calibration and model')
+    _file_reference(receipt['manifest'])
     if (type(receipt.get("seed")) is not int or
             (receipt.get("route_id"), receipt.get("town"), receipt.get("track"), receipt["seed"]) != (
                 "3255", "Town13", "SENSORS", 0)):
@@ -205,9 +210,10 @@ def _validate_smoke_receipt(path):
         count = record.get("consecutive_full_sensor_packets")
         checks = ("frame_binding_verified", "calibration_verified", "weights_loaded_verified",
                   "vehicle_state_feedback_verified", "next_observation_feedback_verified")
-        if type(count) is not int or count < 12 or not all(record.get(key) is True for key in checks):
+        if (type(count) is not int or count<12 or not all(record.get(key) is True for key in checks)
+                or record.get('calibration_sha256')!=calibration['sha256']):
             raise ValueError(f"incomplete calibration, load, or 12-frame feedback evidence for smoke mode {mode}")
-        refs = {name: _file_reference(record[name]) for name in ('evaluator','trace','recorder','worker_log')}
+        refs = {name: _file_reference(record[name]) for name in ('evaluator','trace','recorder','worker_log','invocation')}
         if len({ref['path'] for ref in refs.values()}) != len(refs) or any(ref['path'] in sources for ref in refs.values()):
             raise ValueError('each smoke arm requires distinct evaluator, trace, recorder and worker files')
         sources.update(ref['path'] for ref in refs.values())
@@ -308,6 +314,8 @@ def runtime_manifest(spec, profile):
     launch = common["worker_launch"]
     launcher = _absolute(launch["launcher"], "executable")
     model_manifest = _absolute(launch["manifest"])
+    if _json(model_manifest).get('mac_fast_component_mps') is True:
+        raise ValueError('The Mac MPS diagnostic cannot qualify official runs')
     pins = {name: {"path": str(path), "sha256": sha256(path)} for name, path in {
         "agent": AGENT, "evaluator": b2d / EVALUATOR, "evaluator_python": evaluator, "carla_egg": egg,
         "carla_launcher": carla / "CarlaUE4.sh", "carla_binary": carla / CARLA_BINARY,
@@ -326,7 +334,8 @@ def runtime_manifest(spec, profile):
         raise ValueError(f"missing qualification evidence: {sorted(required - assets.keys())}")
     _verify_model_load(_json(Path(assets['linux_model_load']['path'])), weights, pins['model_manifest']['sha256'])
     if profile != "smoke":
-        assets.update(_validate_smoke_receipt(Path(assets["official_smoke"]["path"])))
+        assets.update(_validate_smoke_receipt(Path(assets['official_smoke']['path']),
+                         model_manifest_sha256=pins['model_manifest']['sha256'],calibration=assets['calibration']))
     if profile == "matrix":
         dev_routes = _read_routes(b2d / DATASET / DEV10, DEV10)
         assets.update(_validate_dev10_receipt(Path(assets["official_dev10"]["path"]), dev_routes))
@@ -622,7 +631,7 @@ def _launch(config, profile, row, seed, mode, attempt_dir, attempt):
             status = result.status if result and result.status in TERMINAL else "incomplete"
             reason = result.reason if result else "missing, malformed or nonterminal evaluator record"
             route_status = result.route_status if result else None
-    digests = {name: digest for name in ("trace.jsonl", "worker.log", "evaluator.log") if (digest := _snapshot(attempt_dir / name))}
+    digests = {name: digest for name in ("start.json", "trace.jsonl", "worker.log", "evaluator.log") if (digest := _snapshot(attempt_dir / name))}
     digests.update(_recorder_hashes(config, attempt_dir))
     _write_once(attempt_dir / "attempt.json", {**identity, "status": status, "exit_code": code, "reason": reason,
                 "evaluator_record_status": route_status, "failure_stage": failure_stage, "finished_utc": _stamp(),

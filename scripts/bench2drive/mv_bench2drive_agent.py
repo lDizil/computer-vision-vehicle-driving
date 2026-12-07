@@ -70,7 +70,8 @@ class MVBench2DriveAgent(AutonomousAgent):
         return camera_sensor_specs(self._loop.camera_profile)+self._loop.navigation.sensor_specs()
 
     def run_step(self, input_data, timestamp):
-        status, (steer, throttle, brake) = self._loop.step(input_data, GameTime.get_frame(), timestamp)
+        elapsed = GameTime.get_carla_time() if hasattr(GameTime,'get_carla_time') else None
+        status, (steer, throttle, brake) = self._loop.step(input_data,GameTime.get_frame(),timestamp,carla_elapsed_s=elapsed)
         self._counts[status] += 1
         return carla.VehicleControl(steer=steer, throttle=throttle, brake=brake,
                                     reverse=False, hand_brake=False, manual_gear_shift=False)
@@ -106,7 +107,7 @@ class SensorControlLoop:
         self._receipt = None
         self._command_id = None
 
-    def step(self, input_data, frame, game_time_s):
+    def step(self, input_data, frame, game_time_s, *, carla_elapsed_s=None):
         if self._failed:
             raise RuntimeError('The SENSORS episode has ended')
         self._receipt = None
@@ -119,10 +120,10 @@ class SensorControlLoop:
             self._failed = True
             self._latched = None
             if self._trace_file is not None:
-                self._write_trace(frame, game_time_s, started_s, 'callback_error', None, type(exc).__name__)
+                self._write_trace(frame,game_time_s,carla_elapsed_s,started_s,'callback_error',None,type(exc).__name__)
             raise
         if self._trace_file is not None:
-            self._write_trace(frame, game_time_s, started_s, status, control)
+            self._write_trace(frame,game_time_s,carla_elapsed_s,started_s,status,control)
         return status, control
 
     def _step(self, input_data, frame, game_time_s):
@@ -192,7 +193,7 @@ class SensorControlLoop:
         self._receipt = {'observation_sha256':digest, 'camera_sha256':pixels, 'wire_sha256':wire_sha,
                          'sensor_count':len(_ALL_IDS), 'pose_xyz_rpy_ue':pose, 'motion_ue':motion, 'route_intent':route}
 
-    def _write_trace(self, frame, game_time_s, start, status, control, error=None):
+    def _write_trace(self, frame, game_time_s, carla_elapsed_s, start, status, control, error=None):
         command = {'kind':'none','id':None,'values':None,'applied_ns':None}
         if control is not None:
             steer, throttle, brake = control
@@ -201,7 +202,7 @@ class SensorControlLoop:
                 self._command_id = str(int(frame))
             command.update(kind='new_plan' if status == 'candidate' else 'held' if held else 'protective',
                            id=self._command_id,values=[throttle,brake,steer])
-        row = dict(frame_id=int(frame),sim_time_s=float(game_time_s),callback_start_ns=round(start*1e9),
+        row = dict(frame_id=int(frame),sim_time_s=float(game_time_s),carla_elapsed_s=carla_elapsed_s,callback_start_ns=round(start*1e9),
                    callback_return_ns=round(self._clock()*1e9),observation_sha256=None,
                    status=status,command=command,error_type=error)
         row.update(self._receipt or {})

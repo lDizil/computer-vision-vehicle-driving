@@ -31,10 +31,12 @@ _PREFIX = Struct("!4sI")
 _MAX_HEADER = 2048
 _OBS_MAGIC = b"MVF1"
 _REPLY_MAGIC = b"MVC1"
+_POLL_MAGIC = b"MVP1"
+_POLL_KEYS = frozenset(("session","frame","us","source_sha256"))
 _OBS_KEYS = {"session", "frame", "us", "pose_xyz_rpy_ue", "motion_ue", "shape", "camera_names", "sha256"}
 _REPLY_KEYS = {"session", "frame", "us", "source_sha256", "status", "control", "sha256"}
 _STATUS = frozenset(("candidate", "no_decision", "stale_frame", "stale_plan", "deadline_expired",
-                     "invalid_timing", "inadmissible", "controller_scope"))
+                     "invalid_timing", "inadmissible", "controller_scope", "review_pending", "review_rejected"))
 _STOP = (0., 0., 1.)
 
 
@@ -159,6 +161,16 @@ class RawObservation:
 
 
 @dataclass(frozen=True)
+class ReviewPoll:
+    stamp: FrameStamp
+    source_sha256: str
+
+    def __post_init__(self):
+        if not isinstance(self.stamp,FrameStamp) or not _digest(self.source_sha256):
+            raise ValueError('A review poll must bind the exact current wire observation')
+
+
+@dataclass(frozen=True)
 class SlowControlLease:
     expires_s: float
     fallback_status: str
@@ -261,9 +273,30 @@ def write_observation(stream, packet):
 
 
 def read_observation(stream):
-    header = _read_header(stream, _OBS_MAGIC, _OBS_KEYS, optional_keys={"route_intent"})
-    if header is None:
+    header = _read_header(stream,_OBS_MAGIC,_OBS_KEYS,optional_keys={"route_intent"})
+    return None if header is None else _read_observation_body(stream,header)
+
+
+def write_review_poll(stream, poll):
+    if not isinstance(poll,ReviewPoll):
+        raise ValueError('Expected immutable review poll')
+    header = _stamp_dict(poll.stamp)
+    header['source_sha256'] = poll.source_sha256
+    _write_header(stream,_POLL_MAGIC,header)
+
+
+def read_study_request(stream):
+    specs = {_OBS_MAGIC:(_OBS_KEYS,{'route_intent'}),_POLL_MAGIC:(_POLL_KEYS,frozenset())}
+    result = _read_header_variant(stream,specs)
+    if result is None:
         return None
+    marker, header = result
+    if marker == _POLL_MAGIC:
+        return ReviewPoll(_stamp(header),header['source_sha256'])
+    return _read_observation_body(stream,header)
+
+
+def _read_observation_body(stream,header):
     shape = header["shape"]
     if (header["camera_names"] != list(CAMERA_NAMES) or shape != [len(CAMERA_NAMES), *CAMERA_SHAPE]
             or any(type(dim) is not int for dim in shape) or not _digest(header["sha256"])):
@@ -383,12 +416,18 @@ def _write_header(stream, magic, header):
 
 
 def _read_header(stream, magic, keys, *, optional_keys=frozenset()):
-    head = _read_exact(stream, _PREFIX.size, optional=True)
+    result = _read_header_variant(stream,{magic:(keys,optional_keys)})
+    return None if result is None else result[1]
+
+
+def _read_header_variant(stream, variants):
+    head = _read_exact(stream,_PREFIX.size,optional=True)
     if head is None:
         return None
-    actual, size = _PREFIX.unpack(head)
-    if actual != magic or not 0 < size <= _MAX_HEADER:
-        raise ValueError("Unexpected frame type or bounded header length")
+    actual,size = _PREFIX.unpack(head)
+    if actual not in variants or not 0 < size <= _MAX_HEADER:
+        raise ValueError('Unexpected frame type or bounded header length')
+    keys,optional_keys = variants[actual]
     try:
         value = json.loads(_read_exact(stream, size).decode("ascii"), object_pairs_hook=_reject_duplicate,
                            parse_constant=_reject_constant)
@@ -396,7 +435,7 @@ def _read_header(stream, magic, keys, *, optional_keys=frozenset()):
         raise ValueError("Nested wire header exceeds the parser bound") from exc
     if type(value) is not dict or not keys<=set(value)<=keys|optional_keys:
         raise ValueError("Invalid frame header fields")
-    return value
+    return actual,value
 
 
 def _reject_duplicate(pairs):

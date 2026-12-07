@@ -164,6 +164,10 @@ class MatrixTest(unittest.TestCase):
             return {"path": str(path), "sha256": matrix.sha256(path)}
 
         records = {}
+        cal=self.root/'calibration.json'
+        cal.write_text('{}')
+        calibration=reference(cal)
+        pin='d'*64
         for mode in smoke["modes"]:
             attempt = self.root / "episodes" / "3255" / "0" / mode / "attempt-0001"
             recorder, worker = attempt / 'physics.log', attempt / 'worker.log'
@@ -171,19 +175,25 @@ class MatrixTest(unittest.TestCase):
             worker.write_text('fixture attestation')
             records[mode] = {
                 "evaluator": reference(attempt / "evaluator.json"), "trace": reference(attempt / "trace.jsonl"),
-                "recorder": reference(recorder), "worker_log": reference(worker),
+                "recorder":reference(recorder), "worker_log":reference(worker), "invocation":reference(attempt/'start.json'),
+                "calibration_sha256":calibration['sha256'],
                 "consecutive_full_sensor_packets": 12, "frame_binding_verified": True, "calibration_verified": True,
                 "weights_loaded_verified": True, "vehicle_state_feedback_verified": True,
                 "next_observation_feedback_verified": True,
             }
-        data = {"route_id": "3255", "town": "Town13", "track": "SENSORS", "seed": 0, "records": records}
+        data = {"route_id":"3255","town":"Town13","track":"SENSORS","seed":0,"records":records,
+                "schema_version":1,"scope":"official_recorder_post_run","status":"verified",
+                "calibration":calibration,"model_manifest_sha256":pin,"manifest":reference(self.root/'manifest.json')}
         receipt = self.root / "receipt.json"
         matrix._write_once(receipt, data)
-        self.assertEqual(len(matrix._validate_smoke_receipt(receipt)), 8)
+        kwargs=dict(calibration=calibration,model_manifest_sha256=pin)
+        self.assertEqual(len(matrix._validate_smoke_receipt(receipt,**kwargs)),10)
+        with self.assertRaisesRegex(ValueError,'exact current calibration and model'):
+            matrix._validate_smoke_receipt(receipt,calibration=calibration,model_manifest_sha256='0'*64)
         records["D"]["consecutive_full_sensor_packets"] = 11
         receipt.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "12-frame feedback evidence for smoke mode D"):
-            matrix._validate_smoke_receipt(receipt)
+            matrix._validate_smoke_receipt(receipt,**kwargs)
 
     def test_executable_path_preserves_virtual_environment_symlink(self):
         link = self.root / "venv-python"

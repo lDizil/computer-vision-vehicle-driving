@@ -7,13 +7,13 @@ from copy import copy
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
-from math import isfinite
+from math import hypot,isfinite,remainder,tau,radians
 from pathlib import Path
 from time import monotonic, sleep
 
 from carla_frame_supervisor import FrameSupervisor
 from carla_live_worker import SLOW_MODES
-from carla_wire import CAMERA_NAMES, ControlReply, FrameStamp, resolve_reply
+from carla_wire import CAMERA_NAMES,ControlReply,FrameStamp,ReviewPoll,resolve_reply
 from reactive_occlusion_world import OCCLUSION_BRANCHES, OcclusionWireWorld
 from reactive_wire_world import (
     FRAME_PERIOD_US,
@@ -28,6 +28,10 @@ from reactive_wire_world import (
 _HANDOVER_SPEED = 5.
 _SESSION = 'mv-paired-handover-v5'
 _STRIDE = OBSERVATION_STRIDE_TICKS
+_REVIEW_MAX_AGE_S = .30
+_REVIEW_MAX_SHIFT_M = .60
+_REVIEW_MAX_SPEED_DELTA_MPS = .5
+_REVIEW_MAX_INITIAL_SPEED_MPS = 12.
 _TICK_S = FRAME_PERIOD_US / 1e6
 _COAST = (0., 0., 0.)
 _STOP = (0., 0., 1.)
@@ -77,6 +81,7 @@ class _AsyncExchange:
         self._clock = clock
         self._pipe_budget = pipe_budget_s
         self._future = None
+        self._review = None
 
     @property
     def busy(self):
@@ -84,7 +89,11 @@ class _AsyncExchange:
 
     @property
     def retired(self):
-        return self._supervisor.retired_reason is not None
+        return self.retired_reason is not None
+
+    @property
+    def retired_reason(self):
+        return self._supervisor.retired_reason
 
     def submit(self, snapshot, due, deadline):
         if self.busy:
@@ -97,6 +106,26 @@ class _AsyncExchange:
         result = self._future.result()
         self._future = None
         return result
+
+    def submit_review(self, poll, until):
+        if self._review is not None or self.busy or self.retired:
+            return False
+        self._review = self._executor.submit(self._poll,poll,until)
+        return True
+
+    @property
+    def reviewing(self):
+        return self._review is not None
+
+    def take_review(self, *, after_terminal=False):
+        if self._review is None or (not after_terminal and not self._review.done()):
+            return None
+        review,self._review = self._review,None
+        return review.result()
+
+    def _poll(self, poll, until):
+        reply = self._supervisor.poll_review(poll,deadline_s=min(until,self._clock()+.040))
+        return reply,self._clock()
 
     def _exchange(self, snapshot, due, deadline):
         start = self._clock()
@@ -130,6 +159,9 @@ class _Accepted:
     until_wall_s: float
     leased_primary: bool
     lease_fallback: bool
+    slow_update: bool = False
+    source_pose: tuple[float,...] | None = None
+    source_motion: tuple[float,...] | None = None
 
 
 class _Actuator:
@@ -145,6 +177,7 @@ class _Actuator:
         self._carry_until_wall = origin + _STRIDE * wall_step_s
         self._wall_period = _STRIDE * wall_step_s
         self._last = None
+        self._pre_review = None
 
     def admit(self, result, *, session, newest_frame, frame, tick_wall_s, issue_wall_s, deadline_wall_s):
         if result.failure or result.retired_reason:
@@ -162,16 +195,51 @@ class _Actuator:
         checked = resolve_reply(stamp, obs['source_sha256'], reply, received_s=issue_wall_s, deadline_s=deadline_wall_s)
         if checked.status in _BINDING_FAILURES:
             return checked.status
+        self._pre_review = None
         self._last = _Accepted(checked, frame, tick_wall_s + self._wall_period,
-                               checked.lease is not None, reply.lease is not None and checked.lease is None)
+                               checked.lease is not None,reply.lease is not None and checked.lease is None,
+                               source_pose=obs.get('pose_xyz_rpy_ue'),source_motion=obs.get('motion_ue'))
         return 'accepted'
+
+    def admit_review(self,reply,*,newest_frame,frame,issued_s,source_deadline,state):
+        active = self._last
+        if (active is None or active.slow_update or reply.status!='candidate' or reply.lease is None
+                or active.reply.status!='candidate' or active.leased_primary
+                or reply.stamp!=active.reply.stamp or reply.stamp.frame!=newest_frame
+                or reply.source_sha256!=active.reply.source_sha256
+                or reply.lease.fallback_status!=active.reply.status
+                or reply.lease.fallback_control!=active.reply.control
+                or frame<active.frame or issued_s>=min(active.until_wall_s,source_deadline,reply.lease.expires_s)
+                or (frame-reply.stamp.frame)*_TICK_S > _REVIEW_MAX_AGE_S
+                or not _bounded_reaction(active,reply,state)):
+            return False
+        # Issuing a new bounded action on the same captured generation does
+        # not grant the reviewed plan a new lease or a longer control window.
+        # Lease governs this newly applied action; stop its effect at the
+        # original Fast hold boundary, the next capture, or lease expiry.
+        self._pre_review = active
+        self._last = _Accepted(reply,frame,min(active.until_wall_s,source_deadline,reply.lease.expires_s),
+                               True,False,True,active.source_pose,active.source_motion)
+        return True
+
+    def review_source(self, newest_frame):
+        active=self._last
+        if (active is None or active.reply.status!='candidate' or active.slow_update or active.leased_primary
+                or active.reply.stamp.frame!=newest_frame):
+            return None
+        return ReviewPoll(active.reply.stamp,active.reply.source_sha256)
 
     def command(self, frame, issue_wall_s):
         active = self._last
+        expired_revision = (active is not None and active.slow_update and issue_wall_s>=active.until_wall_s)
+        if expired_revision:
+            active = self._pre_review
         if active is not None and frame < active.frame + _STRIDE and issue_wall_s < active.until_wall_s:
             checked = active.reply
             return {
-                'source': 'new_bound_reply' if active.frame == frame else 'retained_bound_reply',
+                'source': ('review_expired_fast_fallback' if expired_revision else
+                           ('new_slow_revision' if active.slow_update else 'new_bound_reply') if active.frame==frame else
+                           'retained_bound_reply'),
                 'source_frame': checked.stamp.frame,
                 'source_sha256': checked.source_sha256,
                 'status': checked.status, 'control': checked.control, 'lease_fallback': active.lease_fallback,
@@ -184,7 +252,25 @@ class _Actuator:
                 'lease_fallback': False, 'leased_primary': False}
 
 
-def _drive(world, link, *, wall_rate, clock=monotonic, sleeper=sleep):
+
+def _bounded_reaction(active, reply, state):
+    if active.source_pose is None or active.source_motion is None:
+        return False
+    old_steer,old_throttle,old_brake=active.reply.control
+    steer,throttle,brake=reply.control
+    # Diagnostic only: a late rectified preview may reduce forward demand,
+    # never initiate lateral motion, add thrust or release the current brake.
+    if steer!=0. or old_steer!=0. or throttle>old_throttle or brake<old_brake:
+        return False
+    pose,motion=state['pose_xyz_rpy_ue'],state['motion_ue']
+    before=active.source_pose
+    speed=active.source_motion[0]
+    return (0.<=speed<=_REVIEW_MAX_INITIAL_SPEED_MPS and abs(motion[0]-speed)<=_REVIEW_MAX_SPEED_DELTA_MPS
+            and hypot(pose[0]-before[0],pose[1]-before[1])<=_REVIEW_MAX_SHIFT_M
+            and abs(remainder(radians(pose[5]-before[5]),tau))<=.02)
+
+
+def _drive(world,link,*,wall_rate,clock=monotonic,sleeper=sleep,review_budget_s=None):
     wall_step = _TICK_S / wall_rate
     first, origin = world.ticks, clock()
     session = world._session
@@ -192,6 +278,8 @@ def _drive(world, link, *, wall_rate, clock=monotonic, sleeper=sleep):
     captures = {}
     trace = []
     current = pending = None
+    review_final = None
+    pending_review = None
 
     def scheduled(frame):
         return origin + (frame - first) * wall_step
@@ -213,11 +301,17 @@ def _drive(world, link, *, wall_rate, clock=monotonic, sleeper=sleep):
             if pending is not None:
                 raise RuntimeError('The single-flight link produced overlapping results')
             pending = result
+        if review_budget_s is not None:
+            complete=link.take_review()
+            if complete is not None:
+                if pending_review is not None:
+                    raise RuntimeError('Overlapping Slow reply polls in a single-flight link')
+                pending_review=complete
         if capture_tick:
             capture_deadline = scheduled(frame + _STRIDE)
             if link.retired:
                 disposition = 'transport_retired'
-            elif link.busy:
+            elif link.busy or (review_budget_s is not None and link.reviewing):
                 disposition = 'worker_or_render_busy'
             elif clock() >= capture_deadline:
                 disposition = 'host_missed_capture_window'
@@ -234,6 +328,24 @@ def _drive(world, link, *, wall_rate, clock=monotonic, sleeper=sleep):
                 captures[pending.frame].update(admission=verdict, admission_checked_frame=frame,
                                                admission_checked_wall_s=issued - origin)
                 pending = None
+        if review_budget_s is not None:
+            if pending_review is not None:
+                reply,received = pending_review
+                same_source = reply.stamp.frame==current
+                if not same_source or received<=due:
+                    accepted = same_source and actuator.admit_review(reply,newest_frame=current,frame=frame,
+                                    issued_s=issued,source_deadline=scheduled(current+_STRIDE),state=world.state())
+                    captures[reply.stamp.frame].setdefault('review_polls',[]).append({
+                        'seen_on_frame':frame,'status':reply.status,'received_wall_s':received-origin,'applied':accepted,
+                        'transport_fault':getattr(link,'retired_reason',None)})
+                    if reply.status!='review_pending':
+                        review_final=reply.stamp.frame
+                    pending_review=None
+            poll = actuator.review_source(current)
+            if (poll is not None and pending_review is None and review_final!=current
+                    and scheduled(current+_STRIDE)-issued>=.075
+                    and issued-scheduled(current)<_REVIEW_MAX_AGE_S):
+                link.submit_review(poll,min(scheduled(current+_STRIDE),issued+.045))
         command = actuator.command(frame, issued)
         before = world.state()
         world.advance_one(command['control'])
@@ -250,6 +362,12 @@ def _drive(world, link, *, wall_rate, clock=monotonic, sleeper=sleep):
     if drained is not None:
         _record(captures[drained.frame], drained, origin)
         captures[drained.frame]['admission'] = 'episode_already_terminal'
+    if review_budget_s is not None:
+        review = pending_review or link.take_review(after_terminal=True)
+        if review is not None:
+            reply,received = review
+            captures[reply.stamp.frame].setdefault('review_polls',[]).append({
+                'seen_on_frame':None,'status':reply.status,'received_wall_s':received-origin,'applied':False})
     return list(captures.values()), trace, ended - origin
 
 
@@ -266,7 +384,7 @@ def _record(row, exchange, origin):
                         'lease_expires_wall_s': None if reply.lease is None else reply.lease.expires_s - origin}
 
 
-def run_paced_handover(branch, supervisor, *, wall_rate=1., pipe_budget_s=1.5, camera_profile='near_stereo'):
+def run_paced_handover(branch,supervisor,*,wall_rate=1.,pipe_budget_s=1.5,camera_profile='near_stereo',review_budget_s=None):
     if (not isfinite(wall_rate) or not .25 <= wall_rate <= 1.
             or not isfinite(pipe_budget_s) or not .5 / wall_rate < pipe_budget_s <= 8.):
         raise ValueError('Expected .25–1 sim s per wall s and a separate, longer finite pipe budget')
@@ -287,7 +405,7 @@ def run_paced_handover(branch, supervisor, *, wall_rate=1., pipe_budget_s=1.5, c
     prehistory = _describe(lead)
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='mv-paced-wire') as executor:
         link = _AsyncExchange(executor, supervisor, clock=monotonic, pipe_budget_s=pipe_budget_s)
-        captures, trace, elapsed_wall = _drive(world, link, wall_rate=wall_rate)
+        captures, trace, elapsed_wall = _drive(world,link,wall_rate=wall_rate,review_budget_s=review_budget_s)
     seen = next((row for row in captures if row.get('visible_cameras')), None)
     if seen is not None and world._first_observed_visible_us is None:
         world._first_observed_visible_us = seen['sim_us']
@@ -303,7 +421,8 @@ def run_paced_handover(branch, supervisor, *, wall_rate=1., pipe_budget_s=1.5, c
         'branch': branch, 'prehistory_camera': prehistory, 'handover': handover,
         'config': {'wall_rate': wall_rate, 'physics_tick_us': FRAME_PERIOD_US, 'capture_stride_ticks': _STRIDE,
                    'pipe_budget_s': pipe_budget_s, 'watchdog_hold_ticks_from_admission': _STRIDE,
-                   'start_speed_mps': _HANDOVER_SPEED, 'camera_profile': camera_profile},
+                   'start_speed_mps': _HANDOVER_SPEED, 'camera_profile': camera_profile,
+                   'nonblocking_review_enabled':review_budget_s is not None},
         'captures': captures, 'ticks': trace,
         'metrics': {**world.metrics(), 'elapsed_after_handover_s': len(trace) * _TICK_S,
                     'wall_elapsed_s': elapsed_wall, 'command_tick_counts': dict(states),
@@ -311,6 +430,7 @@ def run_paced_handover(branch, supervisor, *, wall_rate=1., pipe_budget_s=1.5, c
                     'candidate_ticks': sum(r['applied']['status'] == 'candidate' for r in trace),
                     'leased_primary_admissions': sum(r['applied']['leased_primary']
                                                     and r['applied']['source'] == 'new_bound_reply' for r in trace),
+                    'accepted_slow_revisions':states.get('new_slow_revision',0),
                     'lease_fallback_admissions': sum(r['applied']['lease_fallback']
                                                     and r['applied']['source'] == 'new_bound_reply' for r in trace),
                     'leased_primary_ticks': sum(r['applied']['leased_primary'] for r in trace),
@@ -322,7 +442,8 @@ def run_paced_handover(branch, supervisor, *, wall_rate=1., pipe_budget_s=1.5, c
 
 def compare_paced_effect(left, right):
     """Prove delivered control changes physics and later same-time pixels, not which mode is better."""
-    if any(left[k] != right[k] for k in ('branch', 'config', 'prehistory_camera', 'handover')):
+    profiles = [{k:v for k,v in run['config'].items() if k != 'nonblocking_review_enabled'} for run in (left,right)]
+    if profiles[0]!=profiles[1] or any(left[k]!=right[k] for k in ('branch','prehistory_camera','handover')):
         raise ValueError('The paced arms must start with the same world, clocks and observations')
     first = None
     for a, b in zip(left['ticks'], right['ticks']):
@@ -392,12 +513,15 @@ def main(argv=None):
     parser.add_argument('--launcher', type=Path, required=True)
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--review-poll',action='store_true',help='receive the current Slow response via nonblocking polls (D only)')
     parser.add_argument('--wall-rate', type=float, default=1.,
                         help='simulation seconds per wall second (1.0 is wall-paced; other rates are diagnostics)')
     parser.add_argument('--pipe-budget-s', type=float, default=1.5,
                         help='wire drain timeout; never extends the capture admission window')
     parser.add_argument('--surface-lab-delivery-lag-s', type=float, default=0.)
     args = parser.parse_args(argv)
+    if args.review_poll and args.mode!='D':
+        parser.error('Current-generation review polls are scoped to the D diagnostic')
     launch, manifest = args.launcher.resolve(strict=True), args.manifest.resolve(strict=True)
     out = args.output.resolve()
     log = out.with_name(out.stem + '-worker.log')
@@ -413,10 +537,13 @@ def main(argv=None):
               '--surface-lab-delivery-lag-s', str(args.surface_lab_delivery_lag_s)]
     if study_mode:
         values.extend(('--study-mode',args.mode,'--study-seed','0'))
+    if args.review_poll:
+        values.append('--study-review-poll')
     with log.open('xb') as diag:
         with FrameSupervisor(values, cwd=launch.parent, stderr_file=diag) as supervisor:
             result = run_paced_handover(args.branch,supervisor,wall_rate=args.wall_rate,
-                                        pipe_budget_s=args.pipe_budget_s,camera_profile=camera_profile)
+                                        pipe_budget_s=args.pipe_budget_s,camera_profile=camera_profile,
+                                        review_budget_s=.3 if args.review_poll else None)
     bind_worker_trace(result,log,mode='timed' if study_mode else args.mode)
     result.update(mode=args.mode, manifest_sha256=sha256(manifest.read_bytes()).hexdigest(),
                   surface_lab_delivery_lag_s=args.surface_lab_delivery_lag_s)

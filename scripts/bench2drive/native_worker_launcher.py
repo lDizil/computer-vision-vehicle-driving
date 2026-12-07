@@ -24,7 +24,7 @@ _BWRAP = "/usr/bin/bwrap"
 _WORKER_OPTIONS = frozenset((
     "--session", "--rear-axle-in-actor-ue-m", "--pinhole-verified", "--reply-budget-s", "--slow-budget-s",
     "--same-frame-wait-s", "--paused-simulator", "--slow-mode", "--surface-lab-delivery-lag-s",
-    "--camera-profile", "--stereo-restart", "--trace-frames", "--study-mode", "--study-audit-frame", "--study-seed", "--steering-calibration", "--limit-slow-forward-effort",
+    "--camera-profile", "--stereo-restart", "--trace-frames", "--study-mode", "--study-audit-frame", "--study-seed", "--study-review-poll", "--study-capture-bank", "--steering-calibration", "--limit-slow-forward-effort",
 ))
 _SPARSE_DEPS = ("conv_module.py", "fpn.py", "resnet.py", "res_layer.py", "transformer.py")
 _SPARSE_OFFICIAL = (
