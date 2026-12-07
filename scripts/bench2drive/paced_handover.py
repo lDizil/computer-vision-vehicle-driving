@@ -531,7 +531,7 @@ def main(argv=None):
     camera_profile = 'stock' if study_mode else 'near_stereo'
     values = [str(launch), '--worker', '--manifest', str(manifest), '--session', _SESSION,
               '--rear-axle-in-actor-ue-m', *map(str, REAR_AXLE_IN_ACTOR_UE_M), '--pinhole-verified',
-              '--reply-budget-s', '1.', '--slow-budget-s', '.3' if study_mode else '6.',
+              '--reply-budget-s', '4.' if study_mode else '1.', '--slow-budget-s', '.3' if study_mode else '6.',
               '--slow-mode', 'timed' if study_mode else args.mode,
               '--camera-profile', camera_profile, '--trace-frames',
               '--surface-lab-delivery-lag-s', str(args.surface_lab_delivery_lag_s)]
