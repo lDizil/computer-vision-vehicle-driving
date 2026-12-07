@@ -4,7 +4,7 @@ import argparse
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
-from math import pi, radians
+from math import atan2, cos, pi, radians, sin
 from pathlib import Path
 import re
 import sys
@@ -40,8 +40,11 @@ REAR_AXLE_IN_ACTOR_UE_M = (-1.25, 0., -WHEEL_RADIUS_M)
 GPS, IMU, ACCEL = 'MV_GPS', 'MV_IMU', 'MV_ACCEL'
 CAR_SIZE_LWH_M = (4.50, 1.90, 1.10)
 CAR_CENTER_FROM_AXLE_M = (1.25, 0., .54)
-SCENARIOS = ('open', 'pedestrian-clear', 'pedestrian-occluded', 'side-crossing',
-             'pedestrian-occluded-mirror', 'contact-check', 'calibration')
+LEGACY_SCENARIOS = ('open', 'pedestrian-clear', 'pedestrian-occluded', 'side-crossing',
+                    'pedestrian-occluded-mirror', 'contact-check', 'calibration')
+LINUX_CONFLICTS = ('slanted-walkway', 'staggered-crossings', 'side-lane-merge', 'long-vehicle-crossing')
+LINUX_CONTROLS = ('parallel-lane-flow',)
+SCENARIOS = (*LEGACY_SCENARIOS, *LINUX_CONFLICTS, *LINUX_CONTROLS)
 
 
 @dataclass(frozen=True)
@@ -74,6 +77,8 @@ class ScenarioSpec:
 def scenario_spec(scenario, seed):
     if scenario not in SCENARIOS or type(seed) is not int or not 0 <= seed <= 2**31 - 1:
         raise ValueError('Expected a registered scenario and a nonnegative signed-32-bit seed')
+    if scenario not in LEGACY_SCENARIOS:
+        return _linux_scenario(scenario, seed)
     shift = (seed % 5 - 2) * 4
     spec = ScenarioSpec(scenario, seed, 24., 240, 1.8)
     if scenario == 'calibration':
@@ -103,6 +108,43 @@ def scenario_spec(scenario, seed):
         point = (x - (3.1 if mirror else 2.8), sign*3.1, 1.10)
         actors.append(ActorSpec('parked-van', 'vehicle', point, point, (4.1, 1.8, 2.2)))
     return ScenarioSpec(scenario, seed, 27. if mirror else spec.goal_x_m, 240, 1.8, tuple(actors))
+
+
+def _linux_scenario(scenario, seed):
+    # Freeze bounded geometry and actor phase independently of results. An
+    # unsigned seed is not a relabelled copy of the old modulo-five timing.
+    draw = sha256(f'mv-webots-linux-holdout-v1/{scenario}/{seed}'.encode('ascii')).digest()
+    offset_x = (draw[0] % 17 - 8) * .10
+    offset_y = (draw[1] % 9 - 4) * .07
+    start_shift = draw[2] % 15 - 7
+    duration_shift = draw[3] % 11 - 5
+
+    def moving(name, kind, start, end, size, onset, duration):
+        sx, sy = start
+        ex, ey = end
+        z = size[2] / 2.
+        return ActorSpec(name, kind, (sx+offset_x,sy+offset_y,z), (ex+offset_x,ey+offset_y,z), size,
+                         atan2(ey-sy,ex-sx), onset+start_shift, duration+duration_shift)
+
+    person = (.52, .48, 1.72)
+    if scenario == 'slanted-walkway':
+        actors = (moving('oblique-pedestrian','pedestrian',(10.8,4.2),(15.6,-4.1),person,44,100),)
+        goal = 24.
+    elif scenario == 'staggered-crossings':
+        actors = (moving('west-pedestrian','pedestrian',(10.3,4.),(10.3,-4.2),person,38,77),
+                  moving('east-pedestrian','pedestrian',(18.7,-4.1),(18.7,4.2),person,66,85))
+        goal = 27.
+    elif scenario == 'side-lane-merge':
+        actors = (moving('merging-car','vehicle',(6.2,-4.7),(19.6,0.),(4.35,1.8,1.45),49,105),)
+        goal = 27.
+    elif scenario == 'long-vehicle-crossing':
+        actors = (moving('junction-van','vehicle',(18.5,7.8),(15.7,-7.2),(6.1,2.1,2.55),51,91),)
+        goal = 26.
+    else:
+        # A visible vehicle moves parallel, not through the ego corridor.
+        actors = (moving('parallel-car','vehicle',(2.4,6.85),(21.,6.85),(4.1,1.78,1.46),26,129),)
+        goal = 24.
+    return ScenarioSpec(scenario,seed,goal,240,1.8,actors)
 
 
 def _checked_asset(root, name):
@@ -160,6 +202,35 @@ def _shape(dimensions, color):
 
 def _box(position, dimensions, color):
     return f'Pose {{ translation {_vec(position)} children [ {_shape(dimensions, color)} ] }}'
+
+
+def _lane_strip(center, yaw, length, width, color):
+    return (f'Pose {{ translation {_vec(center)} rotation 0 0 1 {yaw:.12g} '
+            f'children [ {_shape((length,width,.012),color)} ] }}')
+
+
+def _linux_road_marks(spec):
+    if spec.scenario in ('slanted-walkway', 'staggered-crossings'):
+        paint = (.66,.68,.67)
+        for actor in spec.actors:
+            ax,ay,_ = actor.start_enu_m
+            bx,by,_ = actor.end_enu_m
+            c,s = cos(actor.yaw_rad),sin(actor.yaw_rad)
+            for n in range(-5,6):
+                # Stripe centres follow the angled crossing; no collision body.
+                center = ((ax+bx)/2+n*.53*c,(ay+by)/2+n*.53*s,.008)
+                yield _lane_strip(center,actor.yaw_rad,.24,.70,paint)
+    else:
+        actor = spec.actors[0]
+        x,y,_ = actor.start_enu_m
+        end_x,end_y,_ = actor.end_enu_m
+        if spec.scenario == 'long-vehicle-crossing':
+            yield _lane_strip(((x+end_x)/2,(y+end_y)/2,.001),actor.yaw_rad,24.,5.8,(.225,.225,.238))
+        elif spec.scenario == 'side-lane-merge':
+            yield _lane_strip(((x+end_x)/2,(y+end_y)/2,.001),actor.yaw_rad,20.,3.2,(.225,.225,.238))
+        else:
+            yield _lane_strip((13.,y,.001),0.,65.,3.1,(.225,.225,.238))
+            yield _lane_strip((13.,(y+1.8)/2,.009),0.,65.,.12,(.72,.74,.76))
 
 
 def _static_solid(tag, position, dimensions, color):
@@ -281,7 +352,9 @@ DEF MV_GROUND Solid {{
 ''']
     for x in range(-9, 43, 3):
         parts.append(_box((float(x),1.72,.002),(1.2,.085,.004),(.7,.74,.76)))
-    if spec.scenario not in ('open', 'calibration', 'contact-check'):
+    if spec.scenario not in LEGACY_SCENARIOS:
+        parts.extend(_linux_road_marks(spec))
+    elif spec.scenario not in ('open', 'calibration', 'contact-check'):
         cross_x = spec.actors[0].start_enu_m[0]
         if spec.scenario == 'side-crossing':
             parts.append(_box((cross_x,0.,-.006),(5.5,23.,.012),(.225,.225,.238)))

@@ -1,14 +1,17 @@
 from dataclasses import asdict
+from hashlib import sha256
 import json
-from math import degrees, pi
+from math import degrees, hypot, pi
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from world import (ACCEL, GPS, IMU, REAR_AXLE_IN_ACTOR_UE_M, SCENARIOS, STEP_MS, WIDTH, HEIGHT,
-                   render_world, rig_cameras, scenario_spec)
+from world import (
+    ACCEL, CAR_CENTER_FROM_AXLE_M, CAR_SIZE_LWH_M, GPS, HEIGHT, IMU, LEGACY_SCENARIOS, LINUX_CONFLICTS,
+    LINUX_CONTROLS, REAR_AXLE_IN_ACTOR_UE_M, SCENARIOS, STEP_MS, WIDTH, render_world, rig_cameras, scenario_spec,
+)
 from controllers.mv_referee.mv_referee import (
     _assert_actor_position, actor_position, common_contacts, footprint, footprint_clearance, run, stage_actor, terminal,
 )
@@ -41,7 +44,7 @@ class WorldTest(unittest.TestCase):
         self.assertIn('supervisor FALSE',driver_segment)
 
     def test_registration_is_bounded_and_distinguishes_development_geometries(self):
-        self.assertEqual(len(SCENARIOS),7)
+        self.assertEqual(set(SCENARIOS),set(LEGACY_SCENARIOS)|set(LINUX_CONFLICTS)|set(LINUX_CONTROLS))
         self.assertFalse(scenario_spec('open',0).actors)
         self.assertEqual(len(scenario_spec('calibration',0).landmarks),3)
         development, independent, mirror = (scenario_spec(name,0) for name in (
@@ -55,6 +58,71 @@ class WorldTest(unittest.TestCase):
             scenario_spec('anything',0)
         with self.assertRaises(ValueError):
             scenario_spec('open',True)
+
+    def test_prior_darwin_world_bytes_are_unchanged(self):
+        pinned = {
+            'open': '24d825109370bd37510d54828bf5c9856c89512ba4b5ff910d5e99ef3f4e70b6',
+            'pedestrian-clear': '4e3b19ecf2cff523c2d93cf6943d154ee96b386f9899243467b122a306f528e8',
+            'pedestrian-occluded': 'b5917a16463646fa67141695db86e3a3b03e427c8e0ad120a850ffdd7ccfdfe9',
+            'side-crossing': 'b880f9d810f1b74b014d662f3f67576895583f2efd39211ee25c04d2a4607f69',
+            'pedestrian-occluded-mirror': '08cdf165a391e916c9874c8b6f8ab2bd132e5f91b9875187b20831deba774f01',
+            'contact-check': 'e275e26d4b8deac99ef7d71a278432d40fa832f962aec202dd3c50a2e82fa5ba',
+            'calibration': 'e044b74121f5138b02f6e6aa7a8b5f8497243a5341b290303fb17302c3607d78',
+        }
+        proto_root=Path('/opt/mv-pinned-webots-assets')
+        with patch('world.verify_assets',return_value=proto_root):
+            for name,digest in pinned.items():
+                with self.subTest(scenario=name):
+                    self.assertEqual(sha256(render_world(name,0,proto_root).encode()).hexdigest(),digest)
+
+    def test_linux_seeds_change_actual_actors_not_only_world_labels(self):
+        old_actor_layouts = {scenario_spec(name,seed).actors for name in LEGACY_SCENARIOS for seed in range(5)}
+        variants = [scenario_spec(name,seed) for name in (*LINUX_CONFLICTS,*LINUX_CONTROLS) for seed in range(5)]
+        self.assertEqual(len({spec.actors for spec in variants}),len(variants))
+        for spec in variants:
+            with self.subTest(scenario=spec.scenario,seed=spec.seed):
+                self.assertEqual(spec,scenario_spec(spec.scenario,spec.seed))
+                self.assertNotEqual(spec.actors,scenario_spec(spec.scenario,spec.seed+5).actors)
+                self.assertNotIn(spec.actors,old_actor_layouts)
+                self.assertEqual(spec.deadline_frame*STEP_MS,12_000)
+                self.assertEqual(spec.route_waypoints_enu,((0.,0.),(spec.goal_x_m,0.)))
+                self.assertEqual(len({actor.actor_id for actor in spec.actors}),len(spec.actors))
+                for actor in spec.actors:
+                    self.assertTrue(0<actor.start_frame<actor.start_frame+actor.travel_frames<spec.deadline_frame)
+                    a=footprint((0.,0.,.36),0.,CAR_SIZE_LWH_M,CAR_CENTER_FROM_AXLE_M[:2])
+                    b=footprint(actor.start_enu_m,actor.yaw_rad,actor.size_lwh_m)
+                    self.assertFalse(footprint_clearance(a,b)[1])
+                if spec.scenario in LINUX_CONFLICTS:
+                    self.assertTrue(any(actor.start_enu_m[1]*actor.end_enu_m[1]<0 or abs(actor.end_enu_m[1])<.5
+                                        for actor in spec.actors))
+                else:
+                    actor,=spec.actors
+                    radius=hypot(CAR_CENTER_FROM_AXLE_M[0]+CAR_SIZE_LWH_M[0]/2,CAR_SIZE_LWH_M[1]/2)
+                    lower=min(actor.start_enu_m[1],actor.end_enu_m[1])-actor.size_lwh_m[1]/2
+                    self.assertGreater(lower,spec.corridor_half_width_m+radius)
+
+    def test_inventory_and_rendered_actors_keep_holdout_truth_out_of_driver(self):
+        inventory=Path(__file__).resolve().parents[2]/'tools/webots/headless/holdout-routes.json'
+        plan=json.loads(inventory.read_text(encoding='utf-8'))
+        final={r['scenario']:r['conflict_slice'] for r in plan['routes'] if r['cohort']=='final'}
+        self.assertEqual(final,{**dict.fromkeys(LINUX_CONFLICTS,True),**dict.fromkeys(LINUX_CONTROLS,False)})
+        excluded={r['scenario'] for r in plan['routes'] if r['cohort']!='final'} | {
+            r['scenario'] for r in plan['excluded_prior_darwin_models']}
+        self.assertEqual(excluded,set(LEGACY_SCENARIOS))
+        self.assertEqual((plan['final_seeds'],plan['final_modes']),(list(range(5)),list('ABCD')))
+        root=Path('/opt/mv-pinned-webots-assets')
+        with patch('world.verify_assets',return_value=root):
+            for name in final:
+                value=render_world(name,0,root)
+                driver,referee=value.split('DEF MV_EGO Car {')[1].split('DEF MV_REFEREE Robot {')
+                self.assertEqual(driver.count('Camera {'),6)
+                route=json.loads(json.loads(driver.split('controllerArgs [ ',1)[1].split(' ]',1)[0]))
+                self.assertEqual(set(route),{'start_x_m','finish_x_m','center_y_m'})
+                policy=json.loads(json.loads(referee.split('customData ',1)[1].splitlines()[0]))
+                self.assertEqual(policy['step_ms'],50)
+                for actor in policy['actors']:
+                    self.assertNotIn(actor['actor_id'],driver)
+                    self.assertIn('DEF '+actor['actor_id'].replace('-','_').upper()+' Solid {',value)
 
 
 class RefereeTest(unittest.TestCase):

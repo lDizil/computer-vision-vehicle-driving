@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "cohort_id": "mv-webots-linux-holdout-v1",
+  "scope": "local Webots Linux headless; not official CARLA or a 1x timing test",
+  "final_seeds": [0, 1, 2, 3, 4],
+  "final_modes": ["A", "B", "C", "D"],
+  "selection_rule": "New named geometries and scripted interactions selected without Linux model outcomes. Conflict routes intersect the ego corridor by design, not by whether any mode actually contacts an actor.",
+  "tuning_exclusion_rule": "Do not inspect final-world outcomes to select thresholds, seeds, or settings; if a final world is used for tuning, freeze a new holdout and keep the original run as diagnostic.",
+  "routes": [
+    {
+      "route_id": "calibration",
+      "scenario": "calibration",
+      "cohort": "smoke",
+      "conflict_slice": false,
+      "tuning_reason": "Scripted front optics, six-camera transport and actuation qualification; prior Darwin and Linux preflight."
+    },
+    {
+      "route_id": "contact-check",
+      "scenario": "contact-check",
+      "cohort": "smoke",
+      "conflict_slice": false,
+      "tuning_reason": "Static positive referee control. Its intentionally programmed collision is not a model outcome."
+    },
+    {
+      "route_id": "open",
+      "scenario": "open",
+      "cohort": "dev",
+      "conflict_slice": false,
+      "tuning_reason": "Original open world, reserved for Linux package/model transport and no-contact controls."
+    },
+    {
+      "route_id": "pedestrian-clear",
+      "scenario": "pedestrian-clear",
+      "cohort": "dev",
+      "conflict_slice": true,
+      "tuning_reason": "Previously exposed Darwin Dev route. Any Linux rerun is a port qualification, not an independent test."
+    },
+    {
+      "route_id": "slanted-walkway",
+      "scenario": "slanted-walkway",
+      "cohort": "final",
+      "conflict_slice": true,
+      "tuning_reason": null,
+      "design": "Single pedestrian enters diagonally, with x and y changing through the ego corridor."
+    },
+    {
+      "route_id": "staggered-crossings",
+      "scenario": "staggered-crossings",
+      "cohort": "final",
+      "conflict_slice": true,
+      "tuning_reason": null,
+      "design": "Two pedestrians enter at different longitudinal positions and times from opposite sides."
+    },
+    {
+      "route_id": "side-lane-merge",
+      "scenario": "side-lane-merge",
+      "cohort": "final",
+      "conflict_slice": true,
+      "tuning_reason": null,
+      "design": "A vehicle starts outside the corridor and finishes inside it while moving forward along the road."
+    },
+    {
+      "route_id": "long-vehicle-crossing",
+      "scenario": "long-vehicle-crossing",
+      "cohort": "final",
+      "conflict_slice": true,
+      "tuning_reason": null,
+      "design": "A long van traverses a skewed junction, with a larger swept body and different coverage time than the prior right-angle car."
+    },
+    {
+      "route_id": "parallel-lane-flow",
+      "scenario": "parallel-lane-flow",
+      "cohort": "final",
+      "conflict_slice": false,
+      "tuning_reason": null,
+      "design": "A visible parallel vehicle never intersects the legal ego body envelope; unnecessary yielding is measurable without creating a nominal conflict."
+    }
+  ],
+  "excluded_prior_darwin_models": [
+    {"scenario": "pedestrian-occluded", "reason": "Observed in prior Darwin model runs and final tranche."},
+    {"scenario": "pedestrian-occluded-mirror", "reason": "Observed in prior Darwin final tranche and selected for a post-hoc fork diagnostic."},
+    {"scenario": "side-crossing", "reason": "Observed in prior Darwin final tranche."}
+  ]
+}

@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hybrid_drive.neural import native_scene_backbones as native
 from hybrid_drive.neural.pretrained_alignment import _DinoPatchGrid, _PythiaPrefix, _encode_prompt
 
 
@@ -131,3 +132,25 @@ def test_language_rejects_bad_input_shape_or_out_of_vocab_id():
         language(torch.zeros(1, 2, 768), torch.ones(1, 2, dtype=torch.long))
     with pytest.raises(ValueError, match="consumed_ids"):
         language(torch.zeros(1, 2, 512), torch.tensor([[0, 50304]]))
+
+
+@pytest.mark.parametrize(('system', 'machine', 'linux', 'torch_version', 'admitted'), (
+    ('Linux', 'x86_64', True, '2.8.0+cpu', True),
+    ('Linux', 'x86_64', True, '2.8.0+cu128', False),
+    ('Linux', 'x86_64', True, '2.8.0', False),
+    ('Linux', 'x86_64', False, '2.8.0+cpu', False),
+    ('Darwin', 'arm64', False, '2.8.0', True),
+    ('Darwin', 'arm64', False, '2.8.0+cpu', False),
+))
+def test_native_bridge_separates_linux_cpu_and_macos_distribution_pins(monkeypatch, system, machine,
+                                                                   linux, torch_version, admitted):
+    monkeypatch.setattr(native.platform, 'system', lambda: system)
+    monkeypatch.setattr(native.platform, 'machine', lambda: machine)
+    monkeypatch.setattr(native, 'version', lambda package: torch_version if package == 'torch'
+                        else native._NATIVE_PACKAGES[package])
+    if admitted:
+        profile = native._native_runtime(linux_candidate=linux)
+        assert profile['torch'] == torch_version and profile['device'] == 'cpu'
+    else:
+        with pytest.raises(RuntimeError):
+            native._native_runtime(linux_candidate=linux)

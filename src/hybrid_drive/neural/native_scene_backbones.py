@@ -56,6 +56,8 @@ def _native_runtime(*, linux_candidate=False):
         raise RuntimeError('The selected offline backbone profile does not match the host')
     packages = {}
     for package, expected in _NATIVE_PACKAGES.items():
+        if linux and package == 'torch':
+            expected += '+cpu'
         actual = version(package)
         if actual != expected:
             raise RuntimeError(f"Native scene bridge requires {package}=={expected}, found {actual}")

@@ -301,6 +301,10 @@ def run():
                     '--steering-calibration',str(WHEELBASE_M),str(WHEEL_ANGLE_LIMIT_RAD),'0.',str(MAX_SPEED_MPS)]
             if not paced:
                 launch.extend(('--same-frame-wait-s','3.8','--paused-simulator'))
+            if os.environ.get('MV_OCI_MODEL') == '1':
+                if sys.platform != 'linux' or not Path('/bridge/ready.json').is_file():
+                    raise RuntimeError('No sealed Linux model socket for this episode')
+                launch = [sys.executable, '-I', '-B', str(repo/'tools/webots/headless/wire_relay.py')]
             log=stack.enter_context((output/'worker.log').open('xb'))
             sov=stack.enter_context(FrameSupervisor(launch,allow_steering=True,stderr_file=log))
             link=DecisionLink(sov,paced)

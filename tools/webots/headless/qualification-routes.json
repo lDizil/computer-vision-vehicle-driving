@@ -1,0 +1,6 @@
+{
+  "scope": "same-scene Linux qualification only; observed Darwin development scenario, excluded from hypothesis",
+  "routes": [
+    {"route_id": "linux-transfer-pedestrian", "scenario": "pedestrian-clear", "cohort": "dev", "conflict_slice": true, "tuning_reason": "known Webots scene, used for model, controls and Linux transport qualification"}
+  ]
+}
