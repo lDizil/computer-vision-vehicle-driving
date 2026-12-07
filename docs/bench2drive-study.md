@@ -98,6 +98,8 @@ done
 
 Для предварительной проверки другого хоста: `python -m study.host_probe --capture host.json`. На Mac дополнительно пробовали изолированную Lima/VZ (2 vCPU/2 ГиБ): Linux ARM64 загрузился, аппаратный Vulkan не обнаружен (`/dev/dri` отсутствовал). VM остановили. Это не опровергает существования иных виртуальных GPU-путей, но не квалифицирует пользовательский Mac для официального Linux-amd64 прогона.
 
+[Локальный физический пилот Webots](webots-study.md) и [безоконная проверка камер](webots-headless.md) — отдельные тесты, не часть официальной матрицы CARLA.
+
 ## Официальный стенд
 
 1. Выделить Linux `amd64` с проверенным Vulkan-рендером. Использовать [CARLA 0.9.15 + AdditionalMaps](https://github.com/carla-simulator/carla/releases/tag/0.9.15), [Bench2Drive 0.0.4 на `55831bf…`](https://github.com/Thinklab-SJTU/Bench2Drive/tree/55831bf43c8097404157753afb21990a192c7a6d) и отдельный Python 3.7/3.8 evaluator с соответствующим `carla` egg. В `no-rendering` RGB не годятся. Использовать отдельный хост или PID namespace: у upstream аварийная очистка ищет процессы по GPU-аргументу.

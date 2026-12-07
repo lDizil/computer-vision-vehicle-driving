@@ -1,0 +1,27 @@
+base:
+  - template:_images/ubuntu-26.04
+minimumLimaVersion: 2.0.0
+vmType: vz
+arch: aarch64
+cpus: 2
+memory: 3GiB
+disk: 10GiB
+mounts: []
+networks: []
+video:
+  display: none
+containerd:
+  system: true
+  user: false
+ssh:
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+vmOpts:
+  vz:
+    rosetta:
+      enabled: true
+      binfmt: true
+portForwards:
+  - guestPortRange: [1, 65535]
+    ignore: true
+propagateProxyEnv: false
