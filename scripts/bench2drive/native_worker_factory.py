@@ -33,7 +33,8 @@ _MANDATORY = frozenset((
     "schema", "repository", "model_base", "sparse4d_runtime", "python", "python_read_roots", "runtime",
     "repository_sources", "repository_head", "adapter_sources", "model_assets", "sparse4d_assets",
 ))
-_OPTIONS = frozenset(("refine_braking", "reuse_adjacent_features", "replacement_boxes", "fast_pace_target_mps"))
+_OPTIONS = frozenset(("refine_braking", "reuse_adjacent_features", "replacement_boxes", "fast_pace_target_mps",
+                      "linux_candidate"))
 _attestation = None
 
 
@@ -67,7 +68,7 @@ def read_manifest(path, expected_sha=None):
             or not all(type(value) is str and value and fullmatch(r"[A-Za-z0-9_.-]+", name)
                        for name, value in runtime["packages"].items())):
         raise ValueError("Expected an explicit package and interpreter profile")
-    if not all(type(manifest.get(name, False)) is bool for name in ("refine_braking", "reuse_adjacent_features")):
+    if not all(type(manifest.get(name, False)) is bool for name in ("refine_braking", "reuse_adjacent_features", "linux_candidate")):
         raise ValueError("Native experimental switches must be booleans")
     if type(manifest["repository_head"]) is not str:
         raise ValueError("Expected a source revision note")
@@ -162,6 +163,9 @@ def create_backend():
     from hybrid_drive.experiments.object_time_hybrid import ObjectTimeHybrid
 
     sources = manifest["adapter_sources"]
+    linux = manifest.get("linux_candidate", False)
+    if linux != (runtime['system'] == 'Linux'):
+        raise RuntimeError('The factory must use the explicitly selected isolated Linux candidate on Linux')
     observer = _load_source("metric_observer", sources["metric_observer"])
     trace = sources["trace_runtime"]
     preprocess = sources["metric_preprocessing"]
@@ -181,6 +185,13 @@ def create_backend():
     cycle = _load_source("native_cycle", sources["native_cycle"])
     cycle.BASE = Path(manifest["model_base"])
     cycle.CACHE = cycle.BASE / "cache"
+    if linux:
+        from hybrid_drive.neural.native_scene_backbones import load_native_scene_bridge
+
+        # Archive has a native-cycle adapter importing the old Darwin entry.
+        # Rebind only that verified module's loader, not its imported model
+        # graph, artifact checks, model weights, or process-wide symbols.
+        cycle.load_native_scene_bridge = lambda path: load_native_scene_bridge(path, linux_candidate=True)
     stack, bridge_sha, profile = cycle.load_native_cycle()
     stack.fast.refine_braking = manifest.get("refine_braking", False)
     torch.set_num_threads(4)
@@ -308,7 +319,8 @@ def _describe_backend(backend, base_fast, manifest, runtime, bridge_sha, profile
             "observer": type(backend.observer).__qualname__,
             "base_observer": type(backend.observer.legacy_capture).__qualname__,
         },
-        "runtime": runtime | {"macos_release": platform.mac_ver()[0]},
+        "runtime": runtime | {"os_release": platform.release(),
+                              "model_device": "cpu", "linux_candidate": manifest.get("linux_candidate", False)},
         "models": {name: {"class": type(model).__qualname__, "parameters": sum(p.numel() for p in model.parameters())}
                    for name, model in models.items()},
         "source_sha256": {name: entry["sha256"] for name, entry in manifest["adapter_sources"].items()},

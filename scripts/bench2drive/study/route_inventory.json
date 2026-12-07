@@ -1,0 +1,486 @@
+{
+  "bench2drive_revision": "55831bf43c8097404157753afb21990a192c7a6d",
+  "conflict_scenario_types": {
+    "intersection": [
+      "BlockedIntersection",
+      "CrossingBicycleFlow",
+      "EnterActorFlow",
+      "InterurbanActorFlow",
+      "InterurbanAdvancedActorFlow",
+      "InvadingTurn",
+      "NonSignalizedJunctionLeftTurn",
+      "NonSignalizedJunctionLeftTurnEnterFlow",
+      "NonSignalizedJunctionRightTurn",
+      "OppositeVehicleRunningRedLight",
+      "OppositeVehicleTakingPriority",
+      "PedestrianCrossing",
+      "SignalizedJunctionLeftTurn",
+      "SignalizedJunctionLeftTurnEnterFlow",
+      "SignalizedJunctionRightTurn",
+      "T_Junction",
+      "VanillaNonSignalizedTurn",
+      "VanillaNonSignalizedTurnEncounterStopsign",
+      "VanillaSignalizedTurnEncounterGreenLight",
+      "VanillaSignalizedTurnEncounterRedLight",
+      "VehicleTurningRoute",
+      "VehicleTurningRoutePedestrian"
+    ],
+    "lateral": [
+      "DynamicObjectCrossing",
+      "HazardAtSideLane",
+      "HazardAtSideLaneTwoWays",
+      "HighwayCutIn",
+      "HighwayExit",
+      "MergerIntoSlowTraffic",
+      "MergerIntoSlowTrafficV2",
+      "ParkingCrossingPedestrian",
+      "ParkingCutIn",
+      "ParkingExit",
+      "SequentialLaneChange",
+      "StaticCutIn",
+      "VehicleOpensDoorTwoWays"
+    ]
+  },
+  "dev10_overlap": [
+    {
+      "by_id": true,
+      "dev_id": "3514",
+      "matrix_ids_by_content": [
+        "3514"
+      ],
+      "same_content_at_same_id": true
+    },
+    {
+      "by_id": true,
+      "dev_id": "3255",
+      "matrix_ids_by_content": [
+        "3255"
+      ],
+      "same_content_at_same_id": true
+    },
+    {
+      "by_id": true,
+      "dev_id": "26405",
+      "matrix_ids_by_content": [
+        "26405"
+      ],
+      "same_content_at_same_id": true
+    },
+    {
+      "by_id": true,
+      "dev_id": "25381",
+      "matrix_ids_by_content": [
+        "25381"
+      ],
+      "same_content_at_same_id": true
+    },
+    {
+      "by_id": true,
+      "dev_id": "25378",
+      "matrix_ids_by_content": [
+        "25378"
+      ],
+      "same_content_at_same_id": true
+    },
+    {
+      "by_id": true,
+      "dev_id": "25424",
+      "matrix_ids_by_content": [
+        "25424"
+      ],
+      "same_content_at_same_id": true
+    },
+    {
+      "by_id": true,
+      "dev_id": "2091",
+      "matrix_ids_by_content": [
+        "2091"
+      ],
+      "same_content_at_same_id": true
+    },
+    {
+      "by_id": true,
+      "dev_id": "27494",
+      "matrix_ids_by_content": [
+        "27494"
+      ],
+      "same_content_at_same_id": true
+    },
+    {
+      "by_id": true,
+      "dev_id": "17569",
+      "matrix_ids_by_content": [
+        "17569"
+      ],
+      "same_content_at_same_id": true
+    },
+    {
+      "by_id": true,
+      "dev_id": "28198",
+      "matrix_ids_by_content": [
+        "28198"
+      ],
+      "same_content_at_same_id": true
+    }
+  ],
+  "dev_routes": [
+    {
+      "conflict_slice": true,
+      "content_sha256": "f355793399dbc413485f8002189403e1700191181cb012af3f7f480b2930a76a",
+      "route_id": "3514",
+      "scenario_types": [
+        "ParkingExit"
+      ],
+      "town": "Town13",
+      "tuning": true
+    },
+    {
+      "conflict_slice": true,
+      "content_sha256": "686c6cc06ef7bad1582e0e1ccc867316ff800949e5f66039ef0cec8aa99a87dc",
+      "route_id": "3255",
+      "scenario_types": [
+        "ParkingCrossingPedestrian"
+      ],
+      "town": "Town13",
+      "tuning": true
+    },
+    {
+      "conflict_slice": true,
+      "content_sha256": "f960a7a431ce663baf1abe2348acac154ebac7c6c37d5330aa0207e48a2457bd",
+      "route_id": "26405",
+      "scenario_types": [
+        "StaticCutIn"
+      ],
+      "town": "Town15",
+      "tuning": true
+    },
+    {
+      "conflict_slice": true,
+      "content_sha256": "e0bbb99110fe629d6cdb8538952393b2bf66052fd34418e6be74221cbbee0749",
+      "route_id": "25381",
+      "scenario_types": [
+        "HazardAtSideLane"
+      ],
+      "town": "Town05",
+      "tuning": true
+    },
+    {
+      "conflict_slice": false,
+      "content_sha256": "78c8f6ae2d518b782cf2288c4e711e0f1b4846c66a4f973582c31fa30c4fa1f3",
+      "route_id": "25378",
+      "scenario_types": [
+        "YieldToEmergencyVehicle"
+      ],
+      "town": "Town03",
+      "tuning": true
+    },
+    {
+      "conflict_slice": false,
+      "content_sha256": "981314c8c14acebc63f9bad2461dc541b44e4a2ee3fd10172641fa5aca94652d",
+      "route_id": "25424",
+      "scenario_types": [
+        "ConstructionObstacleTwoWays"
+      ],
+      "town": "Town11",
+      "tuning": true
+    },
+    {
+      "conflict_slice": true,
+      "content_sha256": "cda54a55e4412920a1ab7ab043e00cb8b9ed59574016e8e53c239973e4581d9c",
+      "route_id": "2091",
+      "scenario_types": [
+        "NonSignalizedJunctionLeftTurn"
+      ],
+      "town": "Town12",
+      "tuning": true
+    },
+    {
+      "conflict_slice": true,
+      "content_sha256": "fd4d1c9a1f63fb77275ec8d3a854299e1d91d95e8c1c4ff8a464b76c18169928",
+      "route_id": "27494",
+      "scenario_types": [
+        "BlockedIntersection"
+      ],
+      "town": "Town04",
+      "tuning": true
+    },
+    {
+      "conflict_slice": true,
+      "content_sha256": "3b8098cc7eaf4772e7a030d7198c545f993de9eae3f8674ce0a3cd39053aa0ee",
+      "route_id": "17569",
+      "scenario_types": [
+        "SequentialLaneChange"
+      ],
+      "town": "Town12",
+      "tuning": true
+    },
+    {
+      "conflict_slice": true,
+      "content_sha256": "4a62c932648ff05f7a13debade3571b4de0571b6fb8c2087ec0aa56661661d3b",
+      "route_id": "28198",
+      "scenario_types": [
+        "SignalizedJunctionLeftTurnEnterFlow"
+      ],
+      "town": "Town15",
+      "tuning": true
+    }
+  ],
+  "exclusion_reasons": {
+    "17569": [
+      "Dev10:17569"
+    ],
+    "2091": [
+      "Dev10:2091"
+    ],
+    "25378": [
+      "Dev10:25378"
+    ],
+    "25381": [
+      "Dev10:25381"
+    ],
+    "25424": [
+      "Dev10:25424"
+    ],
+    "26405": [
+      "Dev10:26405"
+    ],
+    "27494": [
+      "Dev10:27494"
+    ],
+    "28198": [
+      "Dev10:28198"
+    ],
+    "3255": [
+      "Dev10:3255"
+    ],
+    "3514": [
+      "Dev10:3514"
+    ]
+  },
+  "xml_sha256": {
+    "bench2drive220.xml": "ffff24b3a2b8584632730fb42de7cb6036af780c3952cfef08ee8cf96a712f88",
+    "drivetransformer_bench2drive_dev10.xml": "6dc398c3835578f026d6268c9a8db4bcabf2113a2f9a141611b66fe48bc68327"
+  },
+  "routes": [
+    {"conflict_slice": true, "content_sha256": "8aa472018e31d3c6f2610204252e837aceae981d5d3cafe53662ae029f78928c", "route_id": "1711", "scenario_types": ["ParkingCutIn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "67c9876e0072eedc63d434145b93be64017230bc6e22377483721aa734a305cf", "route_id": "1773", "scenario_types": ["ParkedObstacle"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "0cb955b925140152a32463a399e409194e9433e72b3b855a91785d3923c223a6", "route_id": "1790", "scenario_types": ["HazardAtSideLane"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "f1a1869438691c7c48d4d2db19f26bca65381685aac5062bf18790c173b798c7", "route_id": "1792", "scenario_types": ["HazardAtSideLane"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "f7531de0f8754ec1c05de793156a7a184684129cff22c67464ecd60ceb58938c", "route_id": "1825", "scenario_types": ["ConstructionObstacleTwoWays"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "69ba42998ec82c9c5396463064df87972f047c96ec31967fa66041e89000f044", "route_id": "1833", "scenario_types": ["ConstructionObstacleTwoWays"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "e8adfc8f48a07f077ce1ce4f74212953537723b6965683ed966fb22ba8424889", "route_id": "1852", "scenario_types": ["AccidentTwoWays"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "9922a5bd8e09f9abefad721adb177f51b48a789cfde07bbef351e1ca45012eb4", "route_id": "1956", "scenario_types": ["ParkingExit"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "251908f5464fee518c51ba540921531e255e5f3e696376d6d2aac805d0357964", "route_id": "2050", "scenario_types": ["SignalizedJunctionRightTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "0ec85f701839353b8519b5262dda5a3f7a3771d2b80fe52544cd449965d388eb", "route_id": "2082", "scenario_types": ["OppositeVehicleRunningRedLight"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "e7024829b148c9b857be9cb386b122a77a42ef2edb1a2ceadd8bf50d366eeb43", "route_id": "2084", "scenario_types": ["NonSignalizedJunctionLeftTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "788c148920f25319a0b0ae1f55c0e6b1a73087b51b101402cbeb03eb64a31767", "route_id": "2086", "scenario_types": ["NonSignalizedJunctionLeftTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "cda54a55e4412920a1ab7ab043e00cb8b9ed59574016e8e53c239973e4581d9c", "route_id": "2091", "scenario_types": ["NonSignalizedJunctionLeftTurn"], "town": "Town12", "tuning": true},
+    {"conflict_slice": true, "content_sha256": "111f75af7f94bc61ce8f1c71e16ae8b2ebc59a3d9f9c7f8769689d823c2176ca", "route_id": "2115", "scenario_types": ["NonSignalizedJunctionRightTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "362c5047a1cf38a4f9120a766debbb3b17493981a2dbecb219a593f4629d59cc", "route_id": "2127", "scenario_types": ["OppositeVehicleTakingPriority"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "71f26184324de8cd65ac17fd09c1e31be02392c5aabf41c52f32eb3714f1c1ae", "route_id": "2129", "scenario_types": ["OppositeVehicleTakingPriority"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "db33aef2de27dec0b3fdf581fed6a7c524f4330124436680fb6428ce9aa064e8", "route_id": "2143", "scenario_types": ["OppositeVehicleTakingPriority"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "79f4affa11adeba7a2437550ad4f6f53847c228c7c887f83738fee90a2200f9e", "route_id": "2144", "scenario_types": ["VehicleTurningRoute"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "1a6059201d62223baf9219584ad465da3dab44b63c494621da533b9a5f2022bb", "route_id": "2164", "scenario_types": ["VehicleTurningRoutePedestrian"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "6d27101616bb7f0e6aa94479415c1abbc273a9443ae4efd58ad8ba4653ba7251", "route_id": "2201", "scenario_types": ["EnterActorFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "cbe3ecb3c6ee77ea1c0c5a339a3a72fdd6d6a0cf4fbc96b1e14692202b38dac8", "route_id": "2204", "scenario_types": ["BlockedIntersection"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "ffd82dd329e82168fa5481b7d37c4cb9c73194feac105cfe5284cf6a10730b14", "route_id": "2215", "scenario_types": ["BlockedIntersection"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "eaa3790b18f4b504a9a19940ce2a28054b6ee6e537f80c070e9e3aab74024ec3", "route_id": "2273", "scenario_types": ["MergerIntoSlowTraffic"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "eaf8db70452642fbd624e02aee47d69f02042af8ff42ba4e8f01278092c41a44", "route_id": "2283", "scenario_types": ["MergerIntoSlowTraffic"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "fba5e60c68b60f37957a1ebf0fc14747115083819f33ce1f56605810fd29f6d8", "route_id": "2286", "scenario_types": ["HighwayCutIn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "5f40b7986c508cdc815a46f56419e01b3e1b39a9013ad25c9d646cffd3de2831", "route_id": "2373", "scenario_types": ["VanillaSignalizedTurnEncounterRedLight"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "d359ae099df85f592f4cb00e7edad77d5414049fa54d07aa4f8a5e0d72708d14", "route_id": "2390", "scenario_types": ["VanillaNonSignalizedTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "410b213e5a1ed540a4a32c59f467f0934a459bbbec164f096cdca789c68e1f93", "route_id": "2397", "scenario_types": ["VanillaNonSignalizedTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "02bcb5361622d258f1109db763b067a84c3df00aad014ae3d3396533c8bd08f8", "route_id": "2403", "scenario_types": ["VanillaNonSignalizedTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "829fa4c2212a70140e60be1d5022eb03fe6155b925d446a1b8709ff5c4c3ee84", "route_id": "2416", "scenario_types": ["VanillaNonSignalizedTurnEncounterStopsign"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "456c66158c0f7143da1bf29a6a13e2f87e84d19a15cb5fc6927499ebce186a32", "route_id": "2509", "scenario_types": ["ConstructionObstacle"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "44aed344fdea6ee7371b8f568756397ddb760b347d8bf667d021564678d78da9", "route_id": "2513", "scenario_types": ["ConstructionObstacle"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "04f2b4c01471feb4b0670297503a7321f941b4638e7f9e8b4266cf047492388d", "route_id": "2534", "scenario_types": ["Accident"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "4728f71b2a0e7c8059460909f3792c6d140f72e585b5744a0a265f9a5fa11315", "route_id": "2539", "scenario_types": ["Accident"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "087b9a327c92dd4530966acc2dc62ed7d44d4510bf3a374db8edbdf90912c9dd", "route_id": "2554", "scenario_types": ["ParkedObstacle"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "2607e962eb8b23406ff09b7c3de1c33fc2be51c035111edac73d588bd557c17e", "route_id": "2606", "scenario_types": ["ConstructionObstacleTwoWays"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "049f710f13b8ef915838728bd35ee821b02e032e5b6f3198c319d085b15966bd", "route_id": "2643", "scenario_types": ["AccidentTwoWays"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "e1102b7c3522f43a64947de8c12168b93fcb4794a984fee0242a33b7e9d4d322", "route_id": "2664", "scenario_types": ["ParkedObstacleTwoWays"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "e40ced1727f2d38bb81045b9ec6b0a586824da3509caa25b8cafcc9079ba0a80", "route_id": "2668", "scenario_types": ["ParkedObstacleTwoWays"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "dedafcdcce7c65a7660ffd2f5d47398ea45df68045cdc77d62b2293f6c9b7e2d", "route_id": "2709", "scenario_types": ["StaticCutIn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "a50172b238b361503a649a404211338ac3d1d5bf8429b6ff7824a891b1326085", "route_id": "2715", "scenario_types": ["StaticCutIn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "0f65fafba3e309fa7f5d6d8758beacc4fde08513e6510fbe7095b2810030a632", "route_id": "2790", "scenario_types": ["InvadingTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "54dfd79f5953d81e87eeb380f6798b5090e768549eba6191154b27859bf130ef", "route_id": "2802", "scenario_types": ["InvadingTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "82bbadc750b49072ee2989a9691dc480ad3995c2f7d4b825e8711a8cd960bdb3", "route_id": "2844", "scenario_types": ["OppositeVehicleRunningRedLight"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "0d6249b718f2a4f56c0a54eb4cf85fa40cafc1593f6fe0084d300c2d0c846e82", "route_id": "2847", "scenario_types": ["OppositeVehicleRunningRedLight"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "03e4f1599a96543b851bf17f000a5b2e8160886177471f978716eb0a132b496a", "route_id": "2881", "scenario_types": ["NonSignalizedJunctionLeftTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "72abd8ad1ae11aa4ff579ae4746080f5218a5dd4cfb5e1709f0a2cd43e7a3979", "route_id": "2903", "scenario_types": ["NonSignalizedJunctionRightTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "b5867dbd7e82ca6d0ef58504a38eed6cfcf051b705da661fb4e39226164659ab", "route_id": "2913", "scenario_types": ["OppositeVehicleTakingPriority"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "b71db043865b54bc0e7e9b546fa61b43d43666c5bb6d065b767dc06e9ec2ced4", "route_id": "2943", "scenario_types": ["VehicleTurningRoute"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "f8334381e48b836061351e81e59b3e9dfd3c6947bc11d8fb43aeb855e0efccee", "route_id": "2989", "scenario_types": ["BlockedIntersection"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "95dc1adebf77283506ee6e0acec7fa9f39167b61537879892862151c4c9baa5d", "route_id": "3048", "scenario_types": ["MergerIntoSlowTraffic"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "0bb55cec81756f7ade5a0f3106013c82fb7304e6bef682c71511ad7744172341", "route_id": "3072", "scenario_types": ["HighwayCutIn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "efb758b5fd1655b127e46296eee958b0a3cc3497b3213b741439656276de916d", "route_id": "3074", "scenario_types": ["HighwayCutIn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "0ae9a22eca4be3e275796bc1a16d2a92768a040d2043defe04bca74a951b4a61", "route_id": "3080", "scenario_types": ["HighwayCutIn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "905fe2b39c891f75b7373d0a3d9f836ff9b9b1120b8965099bde28dce2078f09", "route_id": "3086", "scenario_types": ["CrossingBicycleFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "e16f07594920278c88022154f17768915243c46f40ac5fe213875b271ea5b277", "route_id": "3090", "scenario_types": ["CrossingBicycleFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "e6a1110004824c8eb73bf6989c9ee9ca0ab558b17108e444dc7952b1f9805857", "route_id": "3093", "scenario_types": ["CrossingBicycleFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "f8a5d4908334dc3ec3e6e95de2d59b42b3633aadf841821b35b836f3adc95f55", "route_id": "3099", "scenario_types": ["CrossingBicycleFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "b60ad2d9d6611bbff27938b015afc71d6d140e994c3772be58cf8a8944c88ef4", "route_id": "3100", "scenario_types": ["CrossingBicycleFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "2ee9a3502ab0fa8f8575f0d5feb74eb2e7418746d6e18d38be62452e3fef4c80", "route_id": "3144", "scenario_types": ["VanillaSignalizedTurnEncounterRedLight"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "9e44e21127302be6fb2155881ece19f7b9c0439ed5dde0fa73863e37f4f0cb11", "route_id": "3178", "scenario_types": ["VanillaNonSignalizedTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "189530e068a7e6377ab9ebcd5bc5bc2af9268777d53b117b255ff1322026e9db", "route_id": "3184", "scenario_types": ["VanillaNonSignalizedTurnEncounterStopsign"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "80721401d9822c8c418fdbba06258c88530b08ba9ca18abbbc569cdfd7b50101", "route_id": "3189", "scenario_types": ["VanillaNonSignalizedTurnEncounterStopsign"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "96cb657c352137f7e8b05a680ded5b6fd26416077e144c3a53c550daf5142db1", "route_id": "3248", "scenario_types": ["ParkingCrossingPedestrian"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "686c6cc06ef7bad1582e0e1ccc867316ff800949e5f66039ef0cec8aa99a87dc", "route_id": "3255", "scenario_types": ["ParkingCrossingPedestrian"], "town": "Town13", "tuning": true},
+    {"conflict_slice": false, "content_sha256": "070376b5d6076b017eda2c7bb62f3b492792159409271d8d8289e9b62fea7a1d", "route_id": "3307", "scenario_types": ["Accident"], "town": "Town13", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "0777298bba182017ae3e03c5d18f3cf99882e1c306cd0ead1a3a6c0b51cbf40f", "route_id": "3364", "scenario_types": ["YieldToEmergencyVehicle"], "town": "Town13", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "f63c5d8827220b9577e2b12e3a86a6667b601cc08e51aa4789ccfd6e462ce6df", "route_id": "3373", "scenario_types": ["YieldToEmergencyVehicle"], "town": "Town13", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "3e80044b9009c2c46ec4ab80ca853bf7021f4d29a4c9e5034b0eda7ea9beafbb", "route_id": "3378", "scenario_types": ["YieldToEmergencyVehicle"], "town": "Town13", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "5e92409e22087c3a66f5a4cbfe934d514a43888b850a8b804f1f1378cc2b7d1f", "route_id": "3380", "scenario_types": ["YieldToEmergencyVehicle"], "town": "Town13", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "30ae57f610d5e5f6d3fa37f589348a340632a389212c50f59fd058bfe043dd48", "route_id": "3410", "scenario_types": ["AccidentTwoWays"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "227e352550d22c6e37ffe578a8cebf664456e2ec4e506f3bc594136d8e61f7e5", "route_id": "3436", "scenario_types": ["HazardAtSideLaneTwoWays"], "town": "Town13", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "a78596472b76ca13bc2ee4e76bcb42c0cbe3758c1a2fdbd4a4d0a28afeda2c87", "route_id": "3457", "scenario_types": ["ParkedObstacleTwoWays"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "df578a38efc2f9329203a907b00de8fb222170c83ff162a804f4e14ac754aa4d", "route_id": "3464", "scenario_types": ["VehicleOpensDoorTwoWays"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "4f5249c00dd0dc35e223e61fe81b97d496807211cf6234f72edf9e6d43b704ef", "route_id": "3472", "scenario_types": ["VehicleOpensDoorTwoWays"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "28a5fa12df0859224e4e86eefe44ba41487cb7f322de19b46363951455b2ee61", "route_id": "3476", "scenario_types": ["VehicleOpensDoorTwoWays"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "4081dfafbbf9665c21d25d16d4107f4bfe773fa94eb440e43952e3642e6a5877", "route_id": "3482", "scenario_types": ["VehicleOpensDoorTwoWays"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "f355793399dbc413485f8002189403e1700191181cb012af3f7f480b2930a76a", "route_id": "3514", "scenario_types": ["ParkingExit"], "town": "Town13", "tuning": true},
+    {"conflict_slice": true, "content_sha256": "075b72a10b70cadbd874c6dcd37e318f64403652b2d3feb0ade3b3403cc246d1", "route_id": "3520", "scenario_types": ["ParkingExit"], "town": "Town13", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "1994500e2bf609752264a2ce6496b1c462b0d3cf656794580d5cf7e31854a98c", "route_id": "3540", "scenario_types": ["HardBreakRoute"], "town": "Town13", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "90a644e41635ac35d3d68a4382f16250b719ed79550933600b058d6ed4e59cf9", "route_id": "3561", "scenario_types": ["ControlLoss"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "6d9eba77ae7cdf3671cf44800a09461ce38d621d00265c48a73189e6e3bfb480", "route_id": "3564", "scenario_types": ["InvadingTurn"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "c8942931adb0aedfe10b1bd146bade98660908b0b38f6b9e69c034c81d3fd9b3", "route_id": "3572", "scenario_types": ["InvadingTurn"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "b1bdce0380f21ab0e152c53cb973ed8e0dd67c9bc6892b5ff2785c8f043962c0", "route_id": "3575", "scenario_types": ["InvadingTurn"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "99d23e7c57b9b982ebd8a584e6b297d67dddabaf188f396b624caf1044fefbbe", "route_id": "3666", "scenario_types": ["NonSignalizedJunctionRightTurn"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "c3756708ebd9212f30ab47764c8aea823fa55cecb0cc8c230999e2754e98c739", "route_id": "3670", "scenario_types": ["NonSignalizedJunctionRightTurn"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "c1c97bb3c4e238c94ba12cad26b60666e54add525707d033817ab81e40fea67b", "route_id": "3676", "scenario_types": ["NonSignalizedJunctionRightTurn"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "a267b5b5924afb1eb481572172f48e2bc07f87e77204d438f2da161c01ea19b0", "route_id": "3697", "scenario_types": ["OppositeVehicleTakingPriority"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "69f86687d2fcef04c0ffe4ec9b876511a7e32e9cdf2f0c7e42fa8adbfc5ee47f", "route_id": "3708", "scenario_types": ["VehicleTurningRoute"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "7433d2820d6a49600f64da5a92a5b63a630d2f080aac5766e41487bcca5b6b4e", "route_id": "3712", "scenario_types": ["VehicleTurningRoute"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "78d8df137e87331d982f5b931d37341aa48851d28d6f0a51ea204b4bf164f580", "route_id": "3717", "scenario_types": ["VehicleTurningRoute"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "4ad850c5a76ca86a2b77d17eb639c6ff2be977eaabb9a12c4aee838f016cf9da", "route_id": "3731", "scenario_types": ["VehicleTurningRoutePedestrian"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "49feb3630f66f9b681b212e9d10e93573f6acfc9cc0448120c3c24e0963170dd", "route_id": "3737", "scenario_types": ["VehicleTurningRoutePedestrian"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "f3ba00c22b69c644f068a2e27fa899c119f5aa0790112e3a5deb4e242e9fb62e", "route_id": "3749", "scenario_types": ["EnterActorFlow"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "5a50984b908d08a446dbfd744cf7d7a2fe6eaea9380ced13e4907988d98796be", "route_id": "3785", "scenario_types": ["MergerIntoSlowTraffic"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "5fa4718e6f6800aeae1a0dee2fd737d6c00a1440f3bc8aa9d7f35f4091f3ede8", "route_id": "3800", "scenario_types": ["MergerIntoSlowTraffic"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "93e58065451939c5a383dbdbee693126f2dbf792c50a738f0fe37181403579d3", "route_id": "3813", "scenario_types": ["HighwayCutIn"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "3af8aeed9e7b2bee8634a552caa6e470c8fd3f1f731974f670d728794fc9c66f", "route_id": "3865", "scenario_types": ["VanillaSignalizedTurnEncounterRedLight"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "504e40d4f02d20e799a035cddf97099fec4672462602cd27a0f82b85d97363ab", "route_id": "3869", "scenario_types": ["VanillaSignalizedTurnEncounterRedLight"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "6e7b609776f5021f961eb88e31d67309eb7e514b8ad60a999b01af8ebfb2ff70", "route_id": "3876", "scenario_types": ["VanillaSignalizedTurnEncounterRedLight"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "98ea964a66e22c24062b76748dd07479c9064252f8304176872dd0451bb8e13e", "route_id": "3890", "scenario_types": ["VanillaNonSignalizedTurn"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "1d44fb47173cde3aae34410952c2b6b3cf5ccffc8c1126c69d55d72badfed5a8", "route_id": "3904", "scenario_types": ["VanillaNonSignalizedTurnEncounterStopsign"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "7246807f1f2f11fefbdc9307e1b0c33aead87bd6aa5200358d9254df5774d9d0", "route_id": "3905", "scenario_types": ["VanillaNonSignalizedTurnEncounterStopsign"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "643b0bcb3f2c5894cb5aa52890354f9a96f78135aa33bb059e9c752d4dae9870", "route_id": "3936", "scenario_types": ["SignalizedJunctionLeftTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "183acfdd9790bdc1b6ee16c502ffa9237e7cdf5eefdd5f7785079d5ddb50b56d", "route_id": "4183", "scenario_types": ["SignalizedJunctionLeftTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "65b9db85146c11fd34309cbe8e3bf43ddb7191fd5c89b1fc232a77923b3403cf", "route_id": "4468", "scenario_types": ["SignalizedJunctionLeftTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "53d8413b2df059edae75f55ab0d8ec230f73393f5c0436398e7e3a3540a667c3", "route_id": "4669", "scenario_types": ["SignalizedJunctionLeftTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "b42ea9009652227e19de66e950952916d09a523d15f2def1229e2b4b7ee915c5", "route_id": "4683", "scenario_types": ["SignalizedJunctionLeftTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "f92ea2aee7ad260dea1e76aea4def0b1b906baf2707fb5c20977d75ed97e1626", "route_id": "4937", "scenario_types": ["SignalizedJunctionRightTurn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "9eb67f22fd75e23e57ff3e3dc0de853ebf0c85b85bf9412c8c7f684f82624bdb", "route_id": "10857", "scenario_types": ["VehicleTurningRoutePedestrian"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "84b54a4535ed4420fa02d9c9edf432ca9f16fabc90bbf1ad313fba919042277a", "route_id": "11381", "scenario_types": ["VehicleTurningRoutePedestrian"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "2142ac803f799fb57129acc93e7dd6de170f76e5d026095abf1e8524d9fecd9c", "route_id": "11715", "scenario_types": ["EnterActorFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "272c8e3eb5fbda75cb217e43cfe28669ccba8bf22925d8d660634477daca0e41", "route_id": "11755", "scenario_types": ["EnterActorFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "ca269ea52cab6b12251f7c730720f89f9454ab768f5a6d46af6db6b87883134e", "route_id": "14194", "scenario_types": ["PedestrianCrossing"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "a75211d66a61ea0e1527ad2bbd674ce3e1b3af2f5e5c126146777c74fd80f4bf", "route_id": "14842", "scenario_types": ["VanillaSignalizedTurnEncounterGreenLight"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "dcab9cec9814a6e835f273387e0c6c8b833867bfacb2ddb5d241ce88a9ca3865", "route_id": "14862", "scenario_types": ["VanillaSignalizedTurnEncounterGreenLight"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "f85ed3f20aec05ee9f778fdddac402c78145bcc9e59772a5a6af154c72202663", "route_id": "14909", "scenario_types": ["VanillaSignalizedTurnEncounterGreenLight"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "1651d14dcb73d21d62d21cd7fe58de100f098aa97ab5a06d9794461f973d67e8", "route_id": "17563", "scenario_types": ["SequentialLaneChange"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "3b8098cc7eaf4772e7a030d7198c545f993de9eae3f8674ce0a3cd39053aa0ee", "route_id": "17569", "scenario_types": ["SequentialLaneChange"], "town": "Town12", "tuning": true},
+    {"conflict_slice": true, "content_sha256": "e534f7b9047daf1ec5a24492aea248ab7d6345782be7b8ea9c4146e14433501b", "route_id": "17598", "scenario_types": ["SequentialLaneChange"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "ab34b7f5fe96110800f4e21e6df814fd74534f8736e809b91616bde3e1fedf12", "route_id": "17635", "scenario_types": ["SequentialLaneChange"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "cd22195157a41686ae005147278bfb6638fad47ae22a6fc37a53c23eafb9674c", "route_id": "17655", "scenario_types": ["SequentialLaneChange"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "d58699c712a9262d612fc4ec91c89ad753f78f49cbf410af49455029bdc63447", "route_id": "17752", "scenario_types": ["DynamicObjectCrossing"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "854ecb0d4bd286ccf66ecb59e7c430158ca2278540c882532a2b13b272bc714d", "route_id": "18252", "scenario_types": ["ParkingCrossingPedestrian"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "a3b359972838b5bfa4abc3e7e7e3904e21ab5daf57b9e9bf9e5ed624b88b8f07", "route_id": "18305", "scenario_types": ["ParkingCutIn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "33530fff5d35eb5c5bcaa0c8904e9b012ca07f187c1f188e67bbc3b92e88ecfa", "route_id": "18311", "scenario_types": ["ParkingCutIn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "d4b3f97d546415815c74637a17b5d1d54d57304b39ac288d397e0f57c7e480c4", "route_id": "18356", "scenario_types": ["ParkingCutIn"], "town": "Town12", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "fff181981975cd50e84ccb425db15cc49ee9708ace750d19664221250bc9c043", "route_id": "20920", "scenario_types": ["ConstructionObstacleTwoWays"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "da0abab7e1b51a676fa43935cb9fe18ac2bb2a93ab2fa53c20edf5526b56478b", "route_id": "23658", "scenario_types": ["HighwayExit"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "587c0dfb1e0da873dda5684bbdd3019187cb09e34ca3b96a2b3c8fa8370481ee", "route_id": "23659", "scenario_types": ["HighwayExit"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "5bc99a05b946e0579941853395d74c275642bfebf5a14615de0b5bdd4a03f14c", "route_id": "23670", "scenario_types": ["HighwayExit"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "431bd0b2ef22759058967b2a43cf649304beb744dc0e16997617d3fa7288a9f9", "route_id": "23687", "scenario_types": ["HighwayExit"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "3affd0dec9a977f7a2eaa510c690e9e418fb2605368beb0d82fd376a1a627279", "route_id": "23695", "scenario_types": ["InterurbanAdvancedActorFlow"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "4859d9df33cc0fc8a433bb689d936a948a0d646496e43aea95d1f9437af71ade", "route_id": "23700", "scenario_types": ["InterurbanAdvancedActorFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "cf7ded35f7ed1d714ca2a8bce65c6a1dde985ec307141a1617fe6434fdbb74f0", "route_id": "23708", "scenario_types": ["InterurbanAdvancedActorFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "45ba831d5090e1cddfbdf5bb9c4e4ca83cd123e4ec4dd4b0f0ff15906d64e09c", "route_id": "23771", "scenario_types": ["MergerIntoSlowTrafficV2"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "645fdea1430deb7bd74cd7c1693ccfe3835642031d1e0ac8e0622c6e11cc78f2", "route_id": "23901", "scenario_types": ["InterurbanActorFlow"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "955de6fad1b86b79db8066bbb9b0df71addb2023000b365b9978239c3cfc9db4", "route_id": "23910", "scenario_types": ["InterurbanActorFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "36459aea39b7787ac78bccf1d9ea424717bc7db4b7e88711f8c3647df94283b6", "route_id": "23918", "scenario_types": ["InterurbanActorFlow"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "671aa0490927a2a02306ec71c59269184fd5f312672c13767b989d822ebde5f8", "route_id": "23930", "scenario_types": ["InterurbanActorFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "b97a38aa736b8fa2d44fe77b2080e65fe590bcf79cdafa7f368fe6c8287edecd", "route_id": "24041", "scenario_types": ["HighwayExit"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "94f9fae00cd0d6c56c4f41d9c280c336a46b9de1979a2c26a7c279e75dfd3dbb", "route_id": "24071", "scenario_types": ["InterurbanAdvancedActorFlow"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "81d02c67c589e29b4015c38c74f9dfea756bb41c9453ecdfbd2748416978a5c9", "route_id": "24078", "scenario_types": ["InterurbanAdvancedActorFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "908d41d86bb010f2012d19bfac306077cee4d2a46a4f499f538b93440810f8b4", "route_id": "24092", "scenario_types": ["MergerIntoSlowTrafficV2"], "town": "Town13", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "f9ec65e0b2888bd661b264c0ded77eefcd4078b74ae403bc1d4b9fec3794388e", "route_id": "24098", "scenario_types": ["InterurbanActorFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "1559ff2b8858cdae58142c1ede52df6b17ae2522007851ed34cafdcfd0238a5d", "route_id": "24206", "scenario_types": ["ParkingCrossingPedestrian"], "town": "Town03", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "80afd50c6322d4bd5df9c883a33517c1e6a09f8e45f6f25a712ec5f6d422d06c", "route_id": "24211", "scenario_types": ["DynamicObjectCrossing"], "town": "Town01", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "10d02b7b2f2ed1919a2104d87ce990c3b01f78740650ced4d779e67da0a8766b", "route_id": "24224", "scenario_types": ["DynamicObjectCrossing"], "town": "Town02", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "6d3ebb3d50bd5818cbbd491f4b943d643ff3af83353f077165b1acdca7524a6f", "route_id": "24240", "scenario_types": ["Accident"], "town": "Town10HD", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "3be614e7e3c175327498ec911f4cc5ba66e4569c4b6b40655d4bc06584fd3298", "route_id": "24252", "scenario_types": ["DynamicObjectCrossing"], "town": "Town11", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "a33f2268049c6699ca6d96759c541b017957fc23d3252a1203e5d37438e46f91", "route_id": "24258", "scenario_types": ["HazardAtSideLaneTwoWays"], "town": "Town07", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "4343fca3718626255caf9aedc9c8d9d37093dec093e69d1d1677a89998f2a7c6", "route_id": "24294", "scenario_types": ["ParkingCrossingPedestrian"], "town": "Town02", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "f1b885beacb38e07efc47f63e5727af62017e53cfeeff84d8479cfd2ecc309d3", "route_id": "24330", "scenario_types": ["HardBreakRoute"], "town": "Town10HD", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "80da57026787d6b8b456ef2cb397fbe9b7923cbeb6135f6ea4808a0aeffb926c", "route_id": "24333", "scenario_types": ["DynamicObjectCrossing"], "town": "Town15", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "3ee3cd7d5e6d88a55b9c98288a007a0cf5efdc027a292d7c4576cb55528b1cd3", "route_id": "24340", "scenario_types": ["ControlLoss"], "town": "Town10HD", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "6cb547e528fa54cbee23c7fe41822c93b264205d6389cd5f50a39343d24dc22e", "route_id": "24367", "scenario_types": ["ConstructionObstacle"], "town": "Town06", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "b823242e66cc4c7e8ee9d8ea80f7a81f2951e7d317f5975744877213f600abc9", "route_id": "24757", "scenario_types": ["ParkedObstacle"], "town": "Town06", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "703cf1d02c49d9aa15a2ce9e20f1b252b8d2501d7fc07ced2e1e0d15dff3319a", "route_id": "24759", "scenario_types": ["ParkingCutIn"], "town": "Town05", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "bd1ffaf9982d3214ba478f7c4196b5b976576eda5aefe366d42b7f2939afa780", "route_id": "24781", "scenario_types": ["HardBreakRoute"], "town": "Town01", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "a326b6742f3ab80be2b01999a6240f9788877e5c4e6a6149e46af350d3b988cd", "route_id": "24784", "scenario_types": ["ControlLoss"], "town": "Town02", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "449821b773e0664007dd8bb262862673cc458641742402fe6be833028af484c7", "route_id": "24785", "scenario_types": ["ConstructionObstacle"], "town": "Town04", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "f2a86528df97a78669001a91c2247ab94f476e6e7b791a000bd01eb2a2f65bfd", "route_id": "24795", "scenario_types": ["ConstructionObstacle"], "town": "Town04", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "49401447649234a4a3e9a2de515c01178ba9b7a5dcc62c725da56abb4bd8d0a0", "route_id": "24816", "scenario_types": ["Accident"], "town": "Town03", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "2fdde84ecdf3cf3c33f2b02be9b0d821930565011ba2ef18e7c4a4bca9e4081a", "route_id": "24841", "scenario_types": ["ControlLoss"], "town": "Town01", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "35824f7ac5406a0eaece580e583519a3ad48fe17b01e7cac051af39d99f5abec", "route_id": "25300", "scenario_types": ["HazardAtSideLane"], "town": "Town04", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "6f243021cb051aa3f374b99681230bb748f7d0dfa221a71d9e37c12ad5c17f99", "route_id": "25318", "scenario_types": ["ParkedObstacle"], "town": "Town05", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "abfc9df62376e49079f8f8c47f764b67ad94047f5a6e2eb13351575ccb6263eb", "route_id": "25358", "scenario_types": ["StaticCutIn"], "town": "Town06", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "78c8f6ae2d518b782cf2288c4e711e0f1b4846c66a4f973582c31fa30c4fa1f3", "route_id": "25378", "scenario_types": ["YieldToEmergencyVehicle"], "town": "Town03", "tuning": true},
+    {"conflict_slice": true, "content_sha256": "e0bbb99110fe629d6cdb8538952393b2bf66052fd34418e6be74221cbbee0749", "route_id": "25381", "scenario_types": ["HazardAtSideLane"], "town": "Town05", "tuning": true},
+    {"conflict_slice": false, "content_sha256": "bba170ff4ae13dedde268c88f7948f40426665bd9cef897c682bc498397e189a", "route_id": "25383", "scenario_types": ["ParkedObstacle"], "town": "Town15", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "981314c8c14acebc63f9bad2461dc541b44e4a2ee3fd10172641fa5aca94652d", "route_id": "25424", "scenario_types": ["ConstructionObstacleTwoWays"], "town": "Town11", "tuning": true},
+    {"conflict_slice": true, "content_sha256": "8082a89cce617b22a386f0872d996c74c8b090f917ecfa59df3ec06e213e87eb", "route_id": "25439", "scenario_types": ["HazardAtSideLane"], "town": "Town15", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "54c06da7192d2dc76a5f5ca7f5032d8b59f3a2d7c2c6e254c7de3ae5b49235a1", "route_id": "25845", "scenario_types": ["AccidentTwoWays"], "town": "Town15", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "1f929d96ae0ab441f65eb5760598abe6590af1c68acab8fbdd25ae143ddab789", "route_id": "25854", "scenario_types": ["HazardAtSideLaneTwoWays"], "town": "Town03", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "a5d00880ecf8f6048669942ae58a4d8c5cb1783af45d8d00e93332a8000d8bf3", "route_id": "25857", "scenario_types": ["AccidentTwoWays"], "town": "Town05", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "46f573675fd03706f156d69fcd60d5f4cf86d0f8b94667cb3dda6ba4924ff856", "route_id": "25863", "scenario_types": ["PedestrianCrossing"], "town": "Town07", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "217b26f38baf314284fe54905603363048e29e21597655dfd61bea641aa309b4", "route_id": "25865", "scenario_types": ["ParkedObstacleTwoWays"], "town": "Town11", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "04db42b9a98ea8e1fcb57381aafbfaff596a5f0d4d31cbc17abee56fd17b8f52", "route_id": "25896", "scenario_types": ["ParkedObstacleTwoWays"], "town": "Town03", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "e5e03644688e002f4169c149545525e2a057f2e941160629da7725e3b5e84c72", "route_id": "25928", "scenario_types": ["VehicleOpensDoorTwoWays"], "town": "Town11", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "a26681e2324bcadfe22300b9390b37c89169938db5f39d75f2d01c11bbee0b37", "route_id": "25951", "scenario_types": ["HazardAtSideLaneTwoWays"], "town": "Town04", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "508f7add01ee91ab44521c2d28260cee7673cfbfeb66a56f28a5d1ccb7731791", "route_id": "25955", "scenario_types": ["HazardAtSideLaneTwoWays"], "town": "Town05", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "decd4719165995c52267af2b689aa8aa1c63daea882735edd26509a1f80e6a9e", "route_id": "25968", "scenario_types": ["VanillaSignalizedTurnEncounterGreenLight"], "town": "Town07", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "ddc09af0b15029ae34cc23dad0397dcfe6528e532ffc7883b178b55cf752aac4", "route_id": "25975", "scenario_types": ["VanillaSignalizedTurnEncounterGreenLight"], "town": "Town07", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "4d0ef84a284be0c43c7410a0e0df73379c2dabd397dc04801c604d124eabc234", "route_id": "26393", "scenario_types": ["ParkingExit"], "town": "Town03", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "8d8dfdd8a37b9adab8b525cfee6ce898a21fd6a17c387c16609b857baae88246", "route_id": "26394", "scenario_types": ["MergerIntoSlowTrafficV2"], "town": "Town06", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "ccb334ef6b87e808db2661fd650ce1f09cb2c78301b739b797d6f6d01c8b94e1", "route_id": "26396", "scenario_types": ["StaticCutIn"], "town": "Town05", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "6152123c86d4284bd8337a358b57b5491b6e338f1b828d34a531122e67edf90a", "route_id": "26401", "scenario_types": ["MergerIntoSlowTrafficV2"], "town": "Town06", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "f960a7a431ce663baf1abe2348acac154ebac7c6c37d5330aa0207e48a2457bd", "route_id": "26405", "scenario_types": ["StaticCutIn"], "town": "Town15", "tuning": true},
+    {"conflict_slice": false, "content_sha256": "ab3583d00aae6f51e96fcde7cbdcc3435986a0e394a43c3bb0b9935bd983ecce", "route_id": "26406", "scenario_types": ["HardBreakRoute"], "town": "Town04", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "70e988d05b1e81afa1b8890e54722ded015217c8bcdc828a8936174e368aa470", "route_id": "26408", "scenario_types": ["MergerIntoSlowTrafficV2"], "town": "Town06", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "cff818e5933ee282ee5d307daba4134e3adbbfd6439f9d513326e66b53d966f1", "route_id": "26418", "scenario_types": ["ControlLoss"], "town": "Town11", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "a80531d193b4040cdf31f5638c93c92198cd9e9d6111621190a98d8f82fb0b6f", "route_id": "26435", "scenario_types": ["ParkingExit"], "town": "Town03", "tuning": false},
+    {"conflict_slice": false, "content_sha256": "c73718587b66fe406d03de535f28af718b75236a0249951dcb8d6b43cb49593c", "route_id": "26456", "scenario_types": ["HardBreakRoute"], "town": "Town03", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "05834f764e375835b26215201ec6901bb11b9affae58606ad0e273f37c4209fd", "route_id": "26458", "scenario_types": ["T_Junction"], "town": "Town07", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "5e83e5435f2af5e84efb76bdf0aeff5d4a24adfe334857492dc51501f0a6a23b", "route_id": "26944", "scenario_types": ["OppositeVehicleRunningRedLight"], "town": "Town04", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "bf97a0715f3bedcaa156cf230718b742971af76f1d9d4cf0a69d0e3e9cd98c0e", "route_id": "26950", "scenario_types": ["OppositeVehicleRunningRedLight"], "town": "Town03", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "8ff1f9e8841bdad60628e58dd46824cf5109313ac9684734669fa8ebca7cd287", "route_id": "26956", "scenario_types": ["SignalizedJunctionRightTurn"], "town": "Town05", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "33758beca5fe1d2a25083735e73d8dffa27a7b36da48575673472a8ea35762ed", "route_id": "26966", "scenario_types": ["SignalizedJunctionRightTurn"], "town": "Town05", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "6e1332c7721cf8d340f7c9657c895b56c2d4f7369e14e670bf966d8e51ee17b5", "route_id": "26990", "scenario_types": ["NonSignalizedJunctionLeftTurn"], "town": "Town03", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "4caf558d9555b3ab0de875afaad5e6ad18264c140bfdfdba3248c9a195e4c047", "route_id": "27018", "scenario_types": ["SignalizedJunctionRightTurn"], "town": "Town15", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "fd4d1c9a1f63fb77275ec8d3a854299e1d91d95e8c1c4ff8a464b76c18169928", "route_id": "27494", "scenario_types": ["BlockedIntersection"], "town": "Town04", "tuning": true},
+    {"conflict_slice": true, "content_sha256": "7051a4f07ccf36185fe9215bd5ccab8291c8955e531d59f86a00d191bdf19ea9", "route_id": "27506", "scenario_types": ["EnterActorFlow"], "town": "Town05", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "8b1862aaf475c8bccb6acb9a419833431737d754a490450f250815b512fa334a", "route_id": "27515", "scenario_types": ["PedestrianCrossing"], "town": "Town03", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "c1fc012d2a2aeccfac46f762b54a5e70d72d02a36864968d5b2ff3d3deadcd9e", "route_id": "27529", "scenario_types": ["PedestrianCrossing"], "town": "Town04", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "5fd6dcbf42d1252f3238c591ea6c6bfad2a6ffc83d33c18165ba3710fc3f1bcc", "route_id": "27532", "scenario_types": ["BlockedIntersection"], "town": "Town11", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "b25cd2ba8b677eb6c371d63cb8bbfd3be3d08e2a218768e070c5a35afb160db2", "route_id": "27582", "scenario_types": ["PedestrianCrossing"], "town": "Town11", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "1774fc5c46d40b1a655420fee62981da4283e3956b075d3eae63ee52ddb6f69b", "route_id": "28035", "scenario_types": ["T_Junction"], "town": "Town01", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "f0e3ed9dc024ebf8b4d7258f717d658c60709cb8cb0df4fee36652af7275d031", "route_id": "28048", "scenario_types": ["T_Junction"], "town": "Town02", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "e190ef81066fb04a6c1fbbdcdea3ed180c105d1b50082f25700baacd3319eb2b", "route_id": "28087", "scenario_types": ["NonSignalizedJunctionLeftTurnEnterFlow"], "town": "Town04", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "edc1c9e43a45653a9823e197304cf29160807e637e2b097f237a4ebb3ceacd0f", "route_id": "28093", "scenario_types": ["NonSignalizedJunctionLeftTurnEnterFlow"], "town": "Town04", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "5c68c7f49be80f1314913212fe2119da57145273d5acc800aa63347f6bf5a55a", "route_id": "28099", "scenario_types": ["SignalizedJunctionLeftTurnEnterFlow"], "town": "Town04", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "efd5d4651d7baf87d4883a3695d066adff9052f48ace943362692ce53429b8fb", "route_id": "28111", "scenario_types": ["T_Junction"], "town": "Town04", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "3e583869e24e9bf228d422aa5819dba90358f46a1111ef8ec5a1b120bcf8d121", "route_id": "28154", "scenario_types": ["T_Junction"], "town": "Town10HD", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "4a62c932648ff05f7a13debade3571b4de0571b6fb8c2087ec0aa56661661d3b", "route_id": "28198", "scenario_types": ["SignalizedJunctionLeftTurnEnterFlow"], "town": "Town15", "tuning": true},
+    {"conflict_slice": true, "content_sha256": "192499ca6ef6c2d19d48f7259d5023d503836bc923f01c08c88a138b24a30c9e", "route_id": "28210", "scenario_types": ["NonSignalizedJunctionLeftTurnEnterFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "a6ef32dcea5522c7783bb5237461846e4879ad0cc66ca16d957005bbf8e86812", "route_id": "28219", "scenario_types": ["NonSignalizedJunctionLeftTurnEnterFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "99ed46ee702accb92b7e3174af46f270a9009455a414c5aa754e2a69d103b1c7", "route_id": "28229", "scenario_types": ["NonSignalizedJunctionLeftTurnEnterFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "4a9575e2f521836cf8c7074f4013f12d023c0ff5f98c33c95ea71f1320404a37", "route_id": "28241", "scenario_types": ["SignalizedJunctionLeftTurnEnterFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "dae3819a9e50a592fce67d1c094ecab28c11f658abf99ca7c6b036078f0fca52", "route_id": "28243", "scenario_types": ["SignalizedJunctionLeftTurnEnterFlow"], "town": "Town12", "tuning": false},
+    {"conflict_slice": true, "content_sha256": "0e6b23f2e6c034c1175bb657404715901f104135f784e4e3881c992ad1c1b567", "route_id": "28330", "scenario_types": ["SignalizedJunctionLeftTurnEnterFlow"], "town": "Town12", "tuning": false}
+  ]
+}

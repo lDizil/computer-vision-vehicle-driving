@@ -111,7 +111,8 @@ class SensorHistory:
 
 def translate_control(current: SensorObservation, expected_plan: CandidateSet | None,
                       bound: BoundDecision | None, *, opened_s: float, now_s: float, deadline_s: float,
-                      limits: KinematicLimits, steering_profile: SimulatorSteeringProfile | None = None) -> ControlReply:
+                      limits: KinematicLimits, steering_profile: SimulatorSteeringProfile | None = None,
+                      allow_calibrated_zero_speed=False) -> ControlReply:
     """Issue one normalized command, nowhere outside the simulated loop.
 
     The caller supplies the active candidate set and trusted monotonic window.
@@ -167,9 +168,10 @@ def translate_control(current: SensorObservation, expected_plan: CandidateSet | 
     if steering_profile is not None and not isinstance(steering_profile, SimulatorSteeringProfile):
         return stop("controller_scope")
     if command is None and steering_profile is not None:
-        steering = request_steering(trajectory, motion, steering_profile)
+        steering = request_steering(trajectory,motion,steering_profile,
+                                    allow_calibrated_zero_speed=allow_calibrated_zero_speed)
         if steering is not None:
-            effort = _longitudinal_effort(steering.first_interval_arc_m, motion, trajectory.interval_s, slack=0.)
+            effort = _longitudinal_effort(steering.first_interval_arc_m, motion, trajectory.interval_s, slack=1e-8)
             if effort is not None:
                 command = (steering.ue_steer, *effort)
     if command is None:

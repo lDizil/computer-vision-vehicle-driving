@@ -266,11 +266,11 @@ def _record(row, exchange, origin):
                         'lease_expires_wall_s': None if reply.lease is None else reply.lease.expires_s - origin}
 
 
-def run_paced_handover(branch, supervisor, *, wall_rate=1., pipe_budget_s=1.5):
+def run_paced_handover(branch, supervisor, *, wall_rate=1., pipe_budget_s=1.5, camera_profile='near_stereo'):
     if (not isfinite(wall_rate) or not .25 <= wall_rate <= 1.
             or not isfinite(pipe_budget_s) or not .5 / wall_rate < pipe_budget_s <= 8.):
         raise ValueError('Expected .25–1 sim s per wall s and a separate, longer finite pipe budget')
-    world = _PacedWorld(branch, session=_SESSION, approach='long', camera_profile='near_stereo')
+    world = _PacedWorld(branch, session=_SESSION, approach='long', camera_profile=camera_profile)
     world._ego.x_m = -_HANDOVER_SPEED * _STRIDE * _TICK_S
     world._ego.speed_mps = _HANDOVER_SPEED
     world._approach = replace(world._approach, exit_tick=world._approach.exit_tick + _STRIDE,
@@ -303,7 +303,7 @@ def run_paced_handover(branch, supervisor, *, wall_rate=1., pipe_budget_s=1.5):
         'branch': branch, 'prehistory_camera': prehistory, 'handover': handover,
         'config': {'wall_rate': wall_rate, 'physics_tick_us': FRAME_PERIOD_US, 'capture_stride_ticks': _STRIDE,
                    'pipe_budget_s': pipe_budget_s, 'watchdog_hold_ticks_from_admission': _STRIDE,
-                   'start_speed_mps': _HANDOVER_SPEED, 'camera_profile': 'near_stereo'},
+                   'start_speed_mps': _HANDOVER_SPEED, 'camera_profile': camera_profile},
         'captures': captures, 'ticks': trace,
         'metrics': {**world.metrics(), 'elapsed_after_handover_s': len(trace) * _TICK_S,
                     'wall_elapsed_s': elapsed_wall, 'command_tick_counts': dict(states),
@@ -388,7 +388,7 @@ def bind_worker_trace(result, log, *, mode):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('branch', choices=OCCLUSION_BRANCHES)
-    parser.add_argument('mode', choices=SLOW_MODES)
+    parser.add_argument('mode', choices=(*SLOW_MODES,'A','D'))
     parser.add_argument('--launcher', type=Path, required=True)
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
@@ -403,15 +403,21 @@ def main(argv=None):
     log = out.with_name(out.stem + '-worker.log')
     if out.exists() or log.exists():
         parser.error('Choose an unused output path')
+    study_mode = args.mode in ('A','D')
+    camera_profile = 'stock' if study_mode else 'near_stereo'
     values = [str(launch), '--worker', '--manifest', str(manifest), '--session', _SESSION,
               '--rear-axle-in-actor-ue-m', *map(str, REAR_AXLE_IN_ACTOR_UE_M), '--pinhole-verified',
-              '--reply-budget-s', '1.', '--slow-budget-s', '6.', '--slow-mode', args.mode,
-              '--camera-profile', 'near_stereo', '--trace-frames',
+              '--reply-budget-s', '1.', '--slow-budget-s', '.3' if study_mode else '6.',
+              '--slow-mode', 'timed' if study_mode else args.mode,
+              '--camera-profile', camera_profile, '--trace-frames',
               '--surface-lab-delivery-lag-s', str(args.surface_lab_delivery_lag_s)]
+    if study_mode:
+        values.extend(('--study-mode',args.mode,'--study-seed','0'))
     with log.open('xb') as diag:
         with FrameSupervisor(values, cwd=launch.parent, stderr_file=diag) as supervisor:
-            result = run_paced_handover(args.branch, supervisor, wall_rate=args.wall_rate, pipe_budget_s=args.pipe_budget_s)
-    bind_worker_trace(result, log, mode=args.mode)
+            result = run_paced_handover(args.branch,supervisor,wall_rate=args.wall_rate,
+                                        pipe_budget_s=args.pipe_budget_s,camera_profile=camera_profile)
+    bind_worker_trace(result,log,mode='timed' if study_mode else args.mode)
     result.update(mode=args.mode, manifest_sha256=sha256(manifest.read_bytes()).hexdigest(),
                   surface_lab_delivery_lag_s=args.surface_lab_delivery_lag_s)
     data = (json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + '\n').encode()

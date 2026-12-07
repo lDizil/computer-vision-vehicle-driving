@@ -1,5 +1,7 @@
 # Сенсорный шов MV для Bench2Drive
 
+Текущий протокол A/B/C/D, запуск и сверка результатов — в [исследовании Bench2Drive](bench2drive-study.md). Ниже — проверка исходного сенсорного шва.
+
 Шов под [Bench2Drive 0.0.4](https://github.com/Thinklab-SJTU/Bench2Drive/tree/0.0.4) и CARLA 0.9.15. Мы проверили формат входа и транспорт локально. Официальный симулятор пока не запускали.
 
 - `scripts/bench2drive/carla_wire.py` принимает шесть RGB-камер upstream в формате BGRA 1600×900, точный номер кадра и `NavFix` из той же сессии/времени. Аннотированных акторов и карты нет в пакете. [Upstream callback](https://raw.githubusercontent.com/Thinklab-SJTU/Bench2Drive/0.0.4/leaderboard/leaderboard/envs/sensor_interface.py#L144-L149) не передаёт раздельные отметки экспозиции: привязываем наблюдения к номеру кадра, не заявляем нулевой skew.

@@ -1,6 +1,7 @@
 """Bench2Drive 0.0.4 SENSORS adapter; evaluator side, Python 3.7."""
 
 from collections import Counter
+from hashlib import sha256
 import json
 import os
 from math import isfinite
@@ -15,7 +16,8 @@ from leaderboard.autoagents.autonomous_agent import AutonomousAgent, Track
 from srunner.scenariomanager.timer import GameTime
 
 from carla_frame_supervisor import FrameSupervisor
-from carla_navfix import PlanarNavFixProducer, SENSOR_IDS as NAV_IDS
+from carla_navfix import GPS, IMU, SPEED, PlanarNavFixProducer, SENSOR_IDS as NAV_IDS
+from carla_route_plan import GpsRoutePlan
 from carla_wire import (
     CAMERA_NAMES, CAMERA_PROFILES, OVERLAP_LAB_PROFILES, camera_sensor_specs, pack_sensors, resolve_reply,
     validate_camera_frame,
@@ -33,7 +35,7 @@ _CONFIG_KEYS = frozenset((
 _DIRECT_WORKER_KEYS = frozenset(('worker_python','factory','factory_import_root'))
 _OPTIONAL_KEYS = _DIRECT_WORKER_KEYS | frozenset((
     'worker_launch', 'observation_stride_ticks', 'same_frame_wait_s', 'synchronous_wait_verified',
-    'slow_mode', 'camera_profile', 'stereo_restart', 'limit_slow_forward_effort',
+    'slow_mode', 'camera_profile', 'stereo_restart', 'limit_slow_forward_effort', 'study_mode',
 ))
 
 
@@ -45,6 +47,7 @@ class MVBench2DriveAgent(AutonomousAgent):
     def __init__(self, carla_host, carla_port, debug=False):
         self._loop = None
         self._counts = Counter()
+        self._route = None
         super().__init__(carla_host, carla_port, debug)
         self.track = Track.SENSORS
 
@@ -53,14 +56,15 @@ class MVBench2DriveAgent(AutonomousAgent):
         return None
 
     def set_global_plan(self, global_plan_gps, global_plan_world_coord):
-        # This smoke adapter does not implement route-conditioned planning.
-        return None
+        # Deliberately discard the world-coordinate objects. The study only
+        # receives the GPS plan explicitly allowed in the SENSORS track.
+        self._route = global_plan_gps
 
     def setup(self, path_to_conf_file):
         if self._loop is not None:
             raise RuntimeError('One setup per Bench2Drive agent instance')
         # 0.0.4 appends "+save_name" to --agent-config, repeatedly across routes.
-        self._loop = _load_loop(path_to_conf_file.partition('+')[0], uuid4().hex)
+        self._loop = _load_loop(path_to_conf_file.partition('+')[0], uuid4().hex, gps_plan=self._route)
 
     def sensors(self):
         return camera_sensor_specs(self._loop.camera_profile)+self._loop.navigation.sensor_specs()
@@ -80,7 +84,8 @@ class MVBench2DriveAgent(AutonomousAgent):
 
 class SensorControlLoop:
     def __init__(self, navigation, supervisor, *, startup_budget_s, frame_budget_s,
-                 allow_steering, clock=monotonic, camera_profile='stock', observation_stride_ticks=1):
+                 allow_steering, clock=monotonic, camera_profile='stock', observation_stride_ticks=1,
+                 route=None, trace_file=None, worker_log=None):
         if type(observation_stride_ticks) is not int or observation_stride_ticks not in (1,10):
             raise ValueError('Observation stride must be the full tick stream or a 0.5 s sample-and-hold')
         self.navigation = navigation
@@ -95,18 +100,30 @@ class SensorControlLoop:
         self._last_frame = None
         self._first_packet = True
         self._failed = False
+        self._route = route
+        self._trace_file = trace_file
+        self._worker_log = worker_log
+        self._receipt = None
+        self._command_id = None
 
     def step(self, input_data, frame, game_time_s):
         if self._failed:
             raise RuntimeError('The SENSORS episode has ended')
+        self._receipt = None
+        started_s = self._clock()
         try:
-            return self._step(input_data, frame, game_time_s)
-        except Exception:
+            status, control = self._step(input_data, frame, game_time_s)
+        except Exception as exc:
             # There is no timeline-reset message on the wire. Abort, rather than pair
             # frames across an omission or use the prior command.
             self._failed = True
             self._latched = None
+            if self._trace_file is not None:
+                self._write_trace(frame, game_time_s, started_s, 'callback_error', None, type(exc).__name__)
             raise
+        if self._trace_file is not None:
+            self._write_trace(frame, game_time_s, started_s, status, control)
+        return status, control
 
     def _step(self, input_data, frame, game_time_s):
         opened = self._clock()
@@ -128,39 +145,81 @@ class SensorControlLoop:
         if sample.fix is None:
             if first_frame and sample.reason == 'warming_up':
                 validate_camera_frame(camera_data,frame=frame)
+                self._observe(camera_data,nav_data,None,None)
                 return 'nav_warmup', _STOP
             raise RuntimeError('Navigation refused frame: ' + sample.reason)
 
+        intent = self._route.preview(sample.fix, self.navigation.local_waypoint) if self._route is not None else None
         if self._latched is not None and frame < self._latched[0]:
             # This is the remainder of an issued actuation, not a transfer of an
             # old plan to a new frame. No lease is renewed by a held physics tick.
             validate_camera_frame(camera_data,frame=frame)
+            self._observe(camera_data,nav_data,sample.fix,intent)
             return self._latched[1], self._latched[2]
 
         self._latched = None
         packet = pack_sensors(camera_data, session=sample.stamp.session, frame=frame,
-                              game_time_s=game_time_s, navigation=sample.fix)
+                              game_time_s=game_time_s, navigation=sample.fix, route_intent=intent)
+        self._observe(camera_data,nav_data,sample.fix,intent,packet.sha256)
         deadline = opened + (self._startup_budget if self._first_packet else self._frame_budget)
         self._first_packet = False
         reply = self._supervisor.exchange(packet, deadline_s=deadline)
         if self._supervisor.retired_reason is not None:
+            if self._receipt is not None:
+                self._receipt['transport_status'] = self._supervisor.retired_reason
             raise RuntimeError('Frame transport retired: ' + self._supervisor.retired_reason)
         reply = resolve_reply(packet.stamp, packet.sha256, reply, received_s=self._clock(),
                               deadline_s=deadline, allow_steering=self._allow_steering)
         if reply.status in _BINDING_FAILURES:
+            if self._receipt is not None:
+                self._receipt['transport_status'] = reply.status
             raise RuntimeError('Frame control refused: ' + reply.status)
         if self._stride>1:
             held_status = 'held_candidate' if reply.status=='candidate' else 'held_brake'
             self._latched = (frame+self._stride,held_status,reply.control)
         return reply.status, reply.control
 
+    def _observe(self, camera, nav, fix, intent, wire_sha=None):
+        if self._trace_file is None:
+            return
+        raw_fix = [list(nav[GPS][1]), list(nav[IMU][1]), float(nav[SPEED][1]['speed'])]
+        pose = None if fix is None else list(fix.pose_xyz_rpy_ue)
+        motion = None if fix is None else list(fix.motion_ue)
+        route = None if intent is None else [intent.forward_m,intent.left_m,intent.remaining_m,intent.approach_speed_mps]
+        pixels = {key: sha256(memoryview(camera[key][1])).hexdigest() for key in CAMERA_NAMES}
+        payload = [pixels, raw_fix, pose, motion, route]
+        digest = sha256(json.dumps(payload, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+        self._receipt = {'observation_sha256':digest, 'camera_sha256':pixels, 'wire_sha256':wire_sha,
+                         'sensor_count':len(_ALL_IDS), 'pose_xyz_rpy_ue':pose, 'motion_ue':motion, 'route_intent':route}
+
+    def _write_trace(self, frame, game_time_s, start, status, control, error=None):
+        command = {'kind':'none','id':None,'values':None,'applied_ns':None}
+        if control is not None:
+            steer, throttle, brake = control
+            held = status in ('held_candidate', 'held_brake')
+            if not held:
+                self._command_id = str(int(frame))
+            command.update(kind='new_plan' if status == 'candidate' else 'held' if held else 'protective',
+                           id=self._command_id,values=[throttle,brake,steer])
+        row = dict(frame_id=int(frame),sim_time_s=float(game_time_s),callback_start_ns=round(start*1e9),
+                   callback_return_ns=round(self._clock()*1e9),observation_sha256=None,
+                   status=status,command=command,error_type=error)
+        row.update(self._receipt or {})
+        self._trace_file.write(json.dumps(row,sort_keys=True,allow_nan=False)+'\n')
+        self._trace_file.flush()
+
     def close(self):
         self._failed = True
         self._latched = None
-        self._supervisor.close()
+        try:
+            self._supervisor.close()
+        finally:
+            for handle in (self._trace_file, self._worker_log):
+                if handle is not None:
+                    handle.close()
 
 
-def _load_loop(config_path, session):
+def _load_loop(config_path, session, gps_plan=None):
     path = Path(config_path)
     if not path.is_absolute():
         raise ValueError('Pass the absolute local --agent-config path')
@@ -213,6 +272,17 @@ def _load_loop(config_path, session):
     if type(effort_guard) is not bool or (effort_guard and
             (mode!='timed' or not same_frame_wait or steering is not None or restart or stride!=10)):
         raise ValueError('Effort guard requires the straight 0.5 s sampled current-frame diagnostic')
+    study = config.get('study_mode')
+    route = None
+    if study is not None:
+        if (study not in ('A','B','C','D') or mode!='timed' or camera_profile!='stock' or stride!=1
+                or restart or effort_guard or steering is None or 'worker_launch' not in config):
+            raise ValueError('Official study uses the pinned launcher, stock optics, calibrated steer and full ticks')
+        route = GpsRoutePlan(gps_plan)
+        seed = os.environ.get('MV_STUDY_EPISODE_SEED', '')
+        if fullmatch(r'[0-9]{1,10}', seed) is None or int(seed) >= 2**32:
+            raise ValueError('Study requires an explicit episode seed')
+        args.extend(('--study-mode',study,'--study-seed',seed))
     args.extend(('--slow-mode',mode,'--camera-profile',camera_profile))
     if effort_guard:
         args.append('--limit-slow-forward-effort')
@@ -224,10 +294,25 @@ def _load_loop(config_path, session):
         env = {'PATH':'/usr/bin:/bin:/usr/sbin:/sbin','LC_ALL':'C','PYTHONDONTWRITEBYTECODE':'1'}
     else:
         env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, search_path)), PYTHONDONTWRITEBYTECODE='1')
-    supervisor = FrameSupervisor(args, allow_steering=steering is not None, cwd=str(project), env=env)
+    trace_file = worker_log = None
+    try:
+        if study is not None:
+            trace_path = Path(os.environ.get('MV_STUDY_TRACE', ''))
+            if not trace_path.is_absolute() or trace_path.name != 'trace.jsonl':
+                raise ValueError('Study requires the absolute attempt trace.jsonl path')
+            trace_file = trace_path.open('x', encoding='utf-8')
+            worker_log = trace_path.with_name('worker.log').open('xb')
+            args.append('--trace-frames')
+        supervisor = FrameSupervisor(args, allow_steering=steering is not None, cwd=str(project), env=env,
+                                     stderr_file=worker_log)
+    except BaseException:
+        for handle in (trace_file, worker_log):
+            if handle is not None:
+                handle.close()
+        raise
     return SensorControlLoop(navigation, supervisor, startup_budget_s=startup,
                              frame_budget_s=frame, allow_steering=steering is not None,camera_profile=camera_profile,
-                             observation_stride_ticks=stride)
+                             observation_stride_ticks=stride,route=route,trace_file=trace_file,worker_log=worker_log)
 
 
 def _worker_command(config,project,worker):

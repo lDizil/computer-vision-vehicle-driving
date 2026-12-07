@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -173,3 +174,27 @@ class WorkerBundleTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LinuxCandidateTest(unittest.TestCase):
+    def test_explicit_cpu_candidate_still_checks_host_and_manifest(self):
+        linux = {'system':'Linux','machine':'x86_64'}
+        self.assertEqual(launcher._host_status('Linux','x86_64',linux), 'unqualified_host')
+        self.assertEqual(launcher._host_status('Linux','x86_64',linux,linux=True), 'explicit_linux_candidate')
+        self.assertEqual(launcher._host_status('Linux','arm64',linux,linux=True), 'unqualified_host')
+        self.assertEqual(launcher._host_status('Linux','amd64',linux,linux=True), 'manifest_host_mismatch')
+
+    def test_linux_worker_builds_readonly_mounts_no_host_network_or_evaluator_data(self):
+        with TemporaryDirectory() as work:
+            base = Path(work)
+            python = Path(sys.executable)
+            scratch = base/'scratch'; scratch.mkdir()
+            source = base/'source'; source.mkdir()
+            weights = base/'weights'; weights.touch()
+            params = launcher._linux_command((source,),(weights,),scratch,python,['worker.py'])
+            self.assertIn('--unshare-all',params)
+            self.assertIn('--die-with-parent',params)
+            self.assertEqual(params[params.index(str(weights))-1], '--ro-bind')
+            self.assertEqual(params.count('--bind'),1)
+            self.assertEqual(params[params.index('--bind')+1],str(scratch))
+            self.assertNotIn(str(Path.home()),params)

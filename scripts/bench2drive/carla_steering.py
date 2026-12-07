@@ -46,13 +46,16 @@ class SteeringRequest:
     first_interval_arc_m: float
 
 
-def request_steering(trajectory, motion, profile: SimulatorSteeringProfile) -> SteeringRequest | None:
+def request_steering(trajectory, motion, profile: SimulatorSteeringProfile, *,
+                     allow_calibrated_zero_speed=False) -> SteeringRequest | None:
     """Depend only on owned poses in the anchored rear-axle candidate."""
     dt = trajectory.interval_s
     v = motion.vx_mps
+    at_rest = (allow_calibrated_zero_speed and profile.min_speed_mps == 0.
+               and 0. <= v <= _POSE_EPS and abs(motion.vy_mps) <= _POSE_EPS)
     if (not .05 <= dt <= 1. or not profile.min_speed_mps <= v <= profile.max_speed_mps
-            or v <= _POSE_EPS or abs(motion.vy_mps) > .25
-            or abs(atan2(motion.vy_mps, v)) > _ARC_HEADING_TOL_RAD):
+            or (not at_rest and (v <= _POSE_EPS or abs(motion.vy_mps) > .25
+                                 or abs(atan2(motion.vy_mps, v)) > _ARC_HEADING_TOL_RAD))):
         return None
 
     previous = (0., 0., 0.)
@@ -87,6 +90,8 @@ def request_steering(trajectory, motion, profile: SimulatorSteeringProfile) -> S
         if chord >= profile.min_lookahead_m:
             preview_angle = angle
 
+    if at_rest and preview_angle is None and prefix_angles:
+        preview_angle = prefix_angles[-1]
     if preview_angle is None or any(abs(angle-preview_angle) > _PREVIEW_STEER_TOL_RAD for angle in prefix_angles):
         return None
     if not profile.min_speed_mps <= 2*first_interval/dt - v <= profile.max_speed_mps:

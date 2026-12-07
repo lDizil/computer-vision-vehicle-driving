@@ -117,9 +117,28 @@ class NavFix:
 
 
 @dataclass(frozen=True)
+class RouteIntent:
+    """GPS global-plan preview in rear-axle FLU coordinates, no simulator truth."""
+
+    forward_m: float
+    left_m: float
+    remaining_m: float
+    approach_speed_mps: float = 6.
+
+    def __post_init__(self):
+        if (not _real(self.forward_m, 40.) or not _real(self.left_m, 40.)
+                or not _real(self.remaining_m, 25_000.) or self.remaining_m < 0.
+                or not _real(self.approach_speed_mps, 6.) or self.approach_speed_mps < 0.):
+            raise ValueError('Invalid route intent in the current local frame')
+        for field_name in ('forward_m','left_m','remaining_m','approach_speed_mps'):
+            object.__setattr__(self,field_name,float(getattr(self,field_name)))
+
+
+@dataclass(frozen=True)
 class RawObservation:
     navigation: NavFix
     bgra: Tuple[bytes, ...] = field(repr=False)
+    route_intent: Optional[RouteIntent] = None
     sha256: str = field(init=False)
 
     def __post_init__(self):
@@ -127,6 +146,8 @@ class RawObservation:
             raise ValueError("Expected a trusted NavFix and six immutable camera buffers")
         if any(type(raw) is not bytes or len(raw) != CAMERA_BYTES for raw in self.bgra):
             raise ValueError("Every BGRA buffer must have the pinned dimensions")
+        if self.route_intent is not None and not isinstance(self.route_intent, RouteIntent):
+            raise ValueError("Route intent must be a validated same-frame navigation preview")
         h = sha256(_canonical(_observation_header(self)))
         for raw in self.bgra:
             h.update(raw)
@@ -193,7 +214,7 @@ def lease_reply(primary, fallback, *, expires_s, allow_steering=False):
                         lease=lease,allow_steering=allow_steering)
 
 
-def pack_sensors(camera_data, *, session, frame, game_time_s, navigation):
+def pack_sensors(camera_data, *, session, frame, game_time_s, navigation, route_intent=None):
     """Convert only the six ordinary RGB tuples returned by the official wrapper."""
     if not _real(game_time_s, _MAX_EPISODE_US / 10**6) or game_time_s < 0:
         raise ValueError("Invalid upstream GameTime seconds")
@@ -201,7 +222,7 @@ def pack_sensors(camera_data, *, session, frame, game_time_s, navigation):
     if not isinstance(navigation, NavFix) or navigation.stamp != stamp:
         raise ValueError("Navigation and camera bundle must bind the same GameTime frame")
     views = _camera_views(camera_data, frame=frame)
-    return RawObservation(navigation, tuple(view.tobytes() for view in views))
+    return RawObservation(navigation, tuple(view.tobytes() for view in views), route_intent)
 
 
 def validate_camera_frame(camera_data, *, frame):
@@ -240,7 +261,7 @@ def write_observation(stream, packet):
 
 
 def read_observation(stream):
-    header = _read_header(stream, _OBS_MAGIC, _OBS_KEYS)
+    header = _read_header(stream, _OBS_MAGIC, _OBS_KEYS, optional_keys={"route_intent"})
     if header is None:
         return None
     shape = header["shape"]
@@ -248,7 +269,10 @@ def read_observation(stream):
             or any(type(dim) is not int for dim in shape) or not _digest(header["sha256"])):
         raise ValueError("Unexpected source roster, format or digest")
     nav = NavFix(_stamp(header), header["pose_xyz_rpy_ue"], header["motion_ue"])
-    obs = RawObservation(nav, tuple(_read_exact(stream, CAMERA_BYTES) for _ in CAMERA_NAMES))
+    route = header.get("route_intent")
+    if "route_intent" in header:
+        route = RouteIntent(*_numbers(route, 4, 25_000.))
+    obs = RawObservation(nav, tuple(_read_exact(stream, CAMERA_BYTES) for _ in CAMERA_NAMES), route)
     if obs.sha256 != header["sha256"]:
         raise ValueError("Observation header or pixel body failed SHA-256 verification")
     return obs
@@ -340,6 +364,9 @@ def _observation_header(packet):
     value = _stamp_dict(packet.stamp)
     value.update(pose_xyz_rpy_ue=packet.navigation.pose_xyz_rpy_ue, motion_ue=packet.navigation.motion_ue,
                  camera_names=CAMERA_NAMES, shape=[len(CAMERA_NAMES), *CAMERA_SHAPE])
+    if packet.route_intent is not None:
+        intent = packet.route_intent
+        value["route_intent"] = (intent.forward_m,intent.left_m,intent.remaining_m,intent.approach_speed_mps)
     return value
 
 

@@ -1,5 +1,7 @@
 # Нейросетевой Fast и воспроизводимые сравнения
 
+Для отдельных замкнутых проездов см. [протокол Bench2Drive A/B/C/D](bench2drive-study.md).
+
 `LatentTransfuserAgent` — официальный NAVSIM v1.1 Latent TransFuser с готовым checkpoint. Это отдельный baseline, не реализация или переименование FSDrive. Используем CPU, `latent=True` и нативные граф/предобработку закреплённого upstream.
 
 ## Вход и веса
