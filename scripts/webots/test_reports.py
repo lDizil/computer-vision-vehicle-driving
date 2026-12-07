@@ -11,7 +11,7 @@ from zipfile import ZipFile
 from scripts.bench2drive.study.diagnostics_io import read_json
 from scripts.bench2drive.study.diagnostics_trigger import trigger_report
 
-from scripts.webots.reports import (_check_fork, _state_digest, build_audit, freeze_trigger_sample, load_worker,
+from scripts.webots.reports import (_check_fork, _late_audit_reply, _state_digest, build_audit, freeze_trigger_sample, load_worker,
                                     runtime, summarize_attempt, trigger_inputs)
 
 
@@ -239,3 +239,12 @@ class WebotsEvidenceTest(TestCase):
             p.write_text('MV_SLOW_COMPLETION {"request_id":"x"}\n' * 2, encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'duplicate request_id'):
                 load_worker(p)
+
+
+def test_audit_late_answer_requires_return_after_the_bound_deadline():
+    start={'study_mode':'D','trigger':'launched','slow_request_id':'window-1','slow_deadline_s':1.3}
+    done={'request_id':'window-1','status':'returned','end_s':1.5}
+    assert _late_audit_reply(start,[],done,'D')
+    assert not _late_audit_reply(start,[],None,'D')
+    assert not _late_audit_reply(start,[],{**done,'end_s':1.3},'D')
+    assert not _late_audit_reply(start,[],{**done,'request_id':'stale'},'D')

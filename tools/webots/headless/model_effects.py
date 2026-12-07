@@ -4,12 +4,13 @@ import argparse
 import csv
 from hashlib import sha256
 import json
+from os import environ
 from pathlib import Path
 import sys
 from types import ModuleType
 
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(environ['MV_HEADLESS_ANALYSIS_REPO']).resolve(strict=True) if 'MV_HEADLESS_ANALYSIS_REPO' in environ else Path(__file__).resolve().parents[3]
 PACKAGE = '_mv_bench2drive_study'
 if PACKAGE not in sys.modules:
     package = ModuleType(PACKAGE)

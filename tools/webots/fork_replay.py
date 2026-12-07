@@ -524,12 +524,31 @@ def _lock(path):
         yield
 
 
+def _headless_env(study, plan):
+    runtime=study['bindings'].get('headless_execution')
+    if not runtime or study['stand'].get('local_renderer')!='xvfb-mesa-llvmpipe':
+        raise ValueError('Linux physical fork requires a sealed Xvfb study')
+    if _load(Path('/execution.json'))!=runtime['profile'] or any(_digest(Path(ref['path']))!=ref['sha256'] for ref in runtime['file_pins']):
+        raise ValueError('Physical fork runtime drifted from source')
+    if (os.environ.get('DISPLAY'),os.environ.get('QT_QPA_PLATFORM'),os.environ.get('LIBGL_ALWAYS_SOFTWARE'))!=(':77','xcb','1'):
+        raise ValueError('Only the headless simulator may create a Linux fork')
+    expected={'mode':'A','seed':plan['seed'],'paced':False,'worker_manifest_sha256':study['files']['worker_manifest']['sha256']}
+    if _load(Path('/bridge/ready.json'))!=expected:
+        raise ValueError('Wrong model, mode or seed bound to branch socket')
+    cpu=Path(study['stand']['webots_ipc_dir'])
+    if cpu != Path('/tmp/mv-wb'):
+        raise ValueError('Expected the preregistered short Webots IPC root')
+    cpu.mkdir(mode=0o700)
+    return {'WEBOTS_TMPDIR':str(cpu),'MV_OCI_MODEL':'1','LIBGL_ALWAYS_SOFTWARE':'1','QT_QPA_PLATFORM':'xcb',
+            'LP_NUM_THREADS':'2','USER':'webots','DISPLAY':':77'}
+
+
 def execute(output,role,limit_s):
     plan_path=output/'fork-plan.json'
     plan=_read_plan(output)
     if (role not in _ROLES or plan['scope']!=_SCOPE or plan['policy']!=_POLICY or plan['horizon_s']!=2.5
-            or not 10<=limit_s<=180):
-        raise ValueError('Limit one run per arm; valid wall timeout 10–180 seconds')
+            or not 10<=limit_s<=720):
+        raise ValueError('Limit one run per arm; valid wall timeout 10–720 seconds')
     study,source=_preflight(plan)
     with _lock(Path(plan['source_study'])/'.run.lock'),_lock(output/'.fork.lock'):
         attempt=output/role
@@ -553,6 +572,8 @@ def execute(output,role,limit_s):
                             'PYTHONDONTWRITEBYTECODE':'1','PYTHONNOUSERSITE':'1','PYTHONHASHSEED':str(plan['seed']),
                             'OMP_NUM_THREADS':'2','MKL_NUM_THREADS':'2','VECLIB_MAXIMUM_THREADS':'2',
                             'PATH':str(interpreter.parent)+os.pathsep+environment.get('PATH',os.defpath)})
+        if study['stand']['system']=='Linux':
+            environment.update(_headless_env(study,plan))
         command = [study['files']['webots']['path'],*study['command_policy']['flags'],str(world)]
         identity = {k:start[k] for k in ('route_id','scenario','seed','mode','attempt')}
         _write(attempt/'start.json',{**identity,'schema_version':1,'scope':_SCOPE,'role':role,'world_sha256':plan['world_sha256'],

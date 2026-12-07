@@ -711,7 +711,9 @@ def _audit_attempt(path):
     identity, mode, trace, events, _timing = _read_attempt(path)
     frames = _frames(trace)
     evidence = {k: {'tick': v, 'fast': events[0].get((k, v.get('wire_sha256'))),
-                    'reviews': events[1].get((k, v.get('wire_sha256')), [])} for k, v in frames.items()}
+                    'reviews': events[1].get((k, v.get('wire_sha256')), []),
+                    'completion': events[2].get((events[0].get((k, v.get('wire_sha256'))) or {}).get('slow_request_id'))}
+                for k, v in frames.items()}
     assets = defaultdict(list)
     image_log = path / 'images.jsonl'
     if image_log.is_file():
@@ -738,8 +740,7 @@ def _audit_card(key, plan, attempt, path, raw):
     proposal = next((e for e in reversed((fast, *item['reviews'])) if e.get('explanation')), {})
     if terminal_claim == 'no_explanation' and proposal:
         raise ValueError('source actually contains an explanation')
-    if terminal_claim == 'late_reply' and not any(e.get('worker_status') in _SOURCE_FAULTS or
-            e.get('review_status') in _SOURCE_FAULTS for e in (fast, *item['reviews'])):
+    if terminal_claim == 'late_reply' and not _late_audit_reply(fast, item['reviews'], item.get('completion'), mode):
         raise ValueError('late/expired response not verified')
     if terminal_claim in ('successful_intervention', 'false_alarm'):
         # Path intervention, correctness and false alarm are causal labels.
@@ -811,6 +812,17 @@ def _audit_card(key, plan, attempt, path, raw):
             'deadline_ns': deadline, 'command': {'kind': actual_command, 'trajectory_id': selected,
                 'applied_ns': cmd['applied_ns'], 'steer': steer, 'throttle': throttle, 'brake': brake},
             'explanation': explanation}
+
+
+def _late_audit_reply(fast, reviews, completion, mode):
+    if any(e.get('worker_status') in _SOURCE_FAULTS or e.get('review_status') in _SOURCE_FAULTS for e in (fast,*reviews)):
+        return True
+    if (completion is None or fast.get('study_mode')!=mode or fast.get('trigger')!='launched'
+            or completion.get('status')!='returned' or completion.get('request_id')!=fast.get('slow_request_id')):
+        return False
+    ended=_seconds_ns(completion.get('end_s'))
+    cutoff=_seconds_ns(fast.get('slow_deadline_s'))
+    return ended is not None and cutoff is not None and ended>cutoff
 
 
 def _copy_asset(attempt, target, tick, decision, asset):
