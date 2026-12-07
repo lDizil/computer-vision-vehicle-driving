@@ -629,10 +629,35 @@ def _site_report(evidence, execution, model, prior, qualifier, qualifier_platfor
     _hardware(p, execution, model)
     _qualification(p, by_role['qualification-ad'], qualifier_platform, qualifier_model, execution, model)
     _final_tables(p, final)
+    _verified_model_effects(p,evidence)
     _timing(p, evidence, execution, model)
     _supplementary(p, evidence, execution, model)
     _remaining(p, prior, evidence, qualifier)
     return p
+
+
+def _verified_model_effects(report, evidence):
+    value = evidence.doc('model-effect-proof/verified-effects.json')
+    if value is None:
+        return
+    if (value.get('scope')!='webots_local_linux_verified_pairs'
+            or value.get('manifest_sha256')!=_digest(evidence.path('runs/final/manifest.json',required=True))
+            or any(digest!=_digest(evidence.path('final-analysis/'+name,required=True))
+                   for name,digest in value['analysis_input_sha256'].items())):
+        raise ValueError('Строгий расчёт пар не привязан к манифесту и исходным таблицам')
+    report.section('Какие пары действительно измеряют эффект модели')
+    report.text('Выше сохранены исходы симуляции. Ниже дополнительно требуем загрузку модели, полную трассу, рабочий '
+                'транспорт, хотя бы один применённый план и проверенный общий префикс. Технический отказ не превращаем '
+                'в эффект компонента и не удаляем его из истории физического проезда.')
+    listing=[]
+    for row in value['comparisons']:
+        endpoint=row['endpoint']
+        n,d=(_unsigned(row[k],k) for k in ('matched_pairs','planned_pairs'))
+        bound=_interval(row.get('ratio_ci95' if endpoint=='contact' else 'difference_ci95_pp'))
+        listing.append((row['comparison'],'контакт' if endpoint=='contact' else 'успех',f'{n}/{d}',
+                        _fmt(_finite(row.get('difference_pp'),'разница')),
+                        _fmt(_finite(row.get('ratio'),'отношение')) if endpoint=='contact' else '—',bound))
+    report.table(('Пара','Исход','Засчитано / план','Δ, п. п.','Доли: отношение','95% ДИ: отношение или Δ'),listing)
 
 
 def _hardware(report, execution, model):
