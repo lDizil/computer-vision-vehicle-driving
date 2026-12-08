@@ -24,7 +24,10 @@ cp "$supp/timing-raw/stride-1/comparison.json" "$out/final/timing/runtime-summar
 cp "$supp/timing-raw/stride-10/comparison.json" "$out/final/timing/stride10-diagnostic.json"
 for d in qualification timing-raw official-plans independent-diagnostics reproduction; do cp -a "$supp/$d" "$out/$d"; done
 cp "$out/queue-state.txt" "$out/reproduction/"
-"${python[@]}" "$scripts/render_report.py" --evidence "$out/final" --qualification-evidence "$out/qualification" \
-    --prior-darwin "$out/independent-diagnostics/darwin-webots-analysis/summary.json" --output "$out/view"
+report_args=(--evidence "$out/final" --qualification-evidence "$out/qualification" --output "$out/view")
+if [[ ${MV_PRIMARY_RERUN:-0} != 1 && -r $out/independent-diagnostics/darwin-webots-analysis/summary.json ]]; then
+    report_args+=(--prior-darwin "$out/independent-diagnostics/darwin-webots-analysis/summary.json")
+fi
+"${python[@]}" "$scripts/render_report.py" "${report_args[@]}"
 "${python[@]}" "$scripts/pack_report.py" --snapshot "$out" --output "$out/MV-Webots-Linux-results.zip"
 sha256sum "$out/MV-Webots-Linux-results.zip" > "$out/archive.sha256"

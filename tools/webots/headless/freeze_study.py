@@ -44,6 +44,7 @@ def main(argv=None):
         data['stand']['note'] = 'Linux Xvfb/llvmpipe; separate containers; not CARLA or continuous 1× performance'
         data['stand']['episode_purpose'] = args.profile
         data['stand']['webots_ipc_dir'] = '/tmp/mv-wb'
+        data['stand']['driver_trace_protocol'] = 'terminal-journal-v1'
         root = REPO / 'tools/webots/headless'
         inputs = [root/name for name in ('lima.yaml','Dockerfile','virtual-display.sh','episode.py','freeze_study.py',
                                          'guest_study.sh','matrix.py','model_worker.py','wire_relay.py')]

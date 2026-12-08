@@ -419,7 +419,7 @@ def freeze(run_dir, profile, dev_xml, final_xml, tuning=None, runtime=None):
 def _lock(run_dir):
     with (run_dir / ".matrix.lock").open("a+b") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
+        yield handle
 
 
 def _episodes(manifest):
@@ -608,7 +608,7 @@ def _command(config, profile, route_id, seed, mode, attempt_dir):
     return args
 
 
-def _launch(config, profile, row, seed, mode, attempt_dir, attempt):
+def _launch(config, profile, row, seed, mode, attempt_dir, attempt, *, lock_fds=()):
     identity = _identity(row["route_id"], seed, mode, attempt)
     command = _command(config, profile, row["route_id"], seed, mode, attempt_dir)
     attempt_dir.mkdir(parents=True)
@@ -623,7 +623,8 @@ def _launch(config, profile, row, seed, mode, attempt_dir, attempt):
     route_status = None
     with (attempt_dir / "evaluator.log").open("xb") as log:
         try:
-            code = subprocess.run(command, cwd=config["b2d_root"], env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+            code = subprocess.run(command, cwd=config["b2d_root"], env=env, stdout=log,
+                                  stderr=subprocess.STDOUT, pass_fds=lock_fds).returncode
         except OSError as exc:
             status, reason, failure_stage = "technical_failure", str(exc), "spawn"
         else:
@@ -631,15 +632,60 @@ def _launch(config, profile, row, seed, mode, attempt_dir, attempt):
             status = result.status if result and result.status in TERMINAL else "incomplete"
             reason = result.reason if result else "missing, malformed or nonterminal evaluator record"
             route_status = result.route_status if result else None
-    digests = {name: digest for name in ("start.json", "trace.jsonl", "worker.log", "evaluator.log") if (digest := _snapshot(attempt_dir / name))}
-    digests.update(_recorder_hashes(config, attempt_dir))
-    _write_once(attempt_dir / "attempt.json", {**identity, "status": status, "exit_code": code, "reason": reason,
-                "evaluator_record_status": route_status, "failure_stage": failure_stage, "finished_utc": _stamp(),
-                "evaluator_sha256": _snapshot(attempt_dir / "evaluator.json"), "artifact_sha256": digests})
+    _record_attempt(config, attempt_dir, identity, status=status, code=code, reason=reason,
+                    route_status=route_status, failure_stage=failure_stage)
     return status
 
 
-def _run_plan(run_dir, manifest, config, limit=None, retry_technical=False, max_attempts=2):
+def _record_attempt(config, attempt_dir, identity, *, status, code, reason, route_status,
+                    failure_stage=None, recovery_digest=None):
+    digests = {name: digest for name in ("start.json", "trace.jsonl", "worker.log", "evaluator.log")
+               if (digest := _snapshot(attempt_dir / name))}
+    digests.update(_recorder_hashes(config, attempt_dir))
+    digest = _snapshot(attempt_dir / "evaluator.json")
+    if recovery_digest is not None and digest != recovery_digest:
+        raise ValueError("evaluator checkpoint changed during recovery")
+    time_field = "recovered_utc" if recovery_digest is not None else "finished_utc"
+    _write_once(attempt_dir / "attempt.json", {**identity, "status": status, "exit_code": code, "reason": reason,
+                "evaluator_record_status": route_status, "failure_stage": failure_stage, time_field: _stamp(),
+                "evaluator_sha256": digest, "artifact_sha256": digests})
+
+
+def recover_terminal(run_dir, route_id, seed, mode, attempt):
+    identity = _identity(route_id, seed, mode, attempt)
+    with _lock(run_dir):
+        manifest_path = run_dir / "manifest.json"
+        _check_manifest_integrity(manifest_path)
+        manifest = _json(manifest_path)
+        config = manifest["qualification"]
+        if manifest["scope"] != "official_bench2drive" or config["status"] != "official_ready":
+            raise ValueError("recovery requires a frozen qualified official run")
+        row = next((r for r, s, m in _episodes(manifest) if (r["route_id"], s, m) == (route_id, seed, mode)), None)
+        if row is None:
+            raise ValueError("episode is outside the frozen manifest")
+        existing = _attempts(_episode(run_dir, route_id, seed, mode))
+        if not existing or len(existing) != attempt or any(
+            not _retryable(path, route_id, seed, mode, n) for n, path in enumerate(existing[:-1], 1)
+        ):
+            raise ValueError("recover only the latest attempt with no prior unresolved or terminal attempt")
+        target = existing[-1]
+        if target.is_symlink() or any((target / name).exists() for name in ("attempt.json", "technical-verdict.json")):
+            raise ValueError("recovery cannot replace attempt or review metadata")
+        start = _json(target / "start.json")
+        if (not _belongs(start, identity)
+                or start.get("command") != _command(config, manifest["profile"], route_id, seed, mode, target)
+                or not (target / "evaluator.log").is_file()):
+            raise ValueError("original evaluator invocation does not match the frozen episode")
+        sealed = sha256(target / "evaluator.json")
+        outcome = read_evaluator(target / "evaluator.json", route_id, row["town"])
+        if outcome.status not in TERMINAL:
+            raise ValueError("cannot recover a nonterminal or technical checkpoint")
+        _record_attempt(config, target, identity, status=outcome.status, code=None, reason=outcome.reason,
+                        route_status=outcome.route_status, recovery_digest=sealed)
+    return {"status": outcome.status, "recovered": True, **identity}
+
+
+def _run_plan(run_dir, manifest, config, limit=None, retry_technical=False, max_attempts=2, *, lock_fds=()):
     started, last, skipped_terminal, skipped_unresolved = 0, None, 0, 0
     for row, seed, mode in _episodes(manifest):
         if limit is not None and started >= limit:
@@ -659,7 +705,8 @@ def _run_plan(run_dir, manifest, config, limit=None, retry_technical=False, max_
                 skipped_unresolved += 1
                 continue
         number = len(previous) + 1
-        last = _launch(config, manifest["profile"], row, seed, mode, episode / f"attempt-{number:04}", number)
+        last = _launch(config, manifest["profile"], row, seed, mode,
+                       episode / f"attempt-{number:04}", number, lock_fds=lock_fds)
         started += 1
         if last not in TERMINAL:
             break
@@ -673,7 +720,7 @@ def _check_manifest_integrity(path):
 
 
 def _official_run(run_dir, limit, retry_technical, max_attempts):
-    with _lock(run_dir):
+    with _lock(run_dir) as run_lock:
         path = run_dir / "manifest.json"
         _check_manifest_integrity(path)
         manifest = _json(path)
@@ -695,7 +742,9 @@ def _official_run(run_dir, limit, retry_technical, max_attempts):
         carla_root = Path(config["evaluator_env"]["CARLA_ROOT"])
         with (carla_root / "CarlaUE4.sh").open("rb") as launcher:
             fcntl.flock(launcher, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return _run_plan(run_dir, manifest, config, limit, retry_technical, max_attempts)
+            # The evaluator itself keeps both locks if this runner dies after spawning it.
+            return _run_plan(run_dir, manifest, config, limit, retry_technical, max_attempts,
+                             lock_fds=(run_lock.fileno(), launcher.fileno()))
 
 
 def main(argv=None):
@@ -720,7 +769,14 @@ def main(argv=None):
     review.add_argument("--reviewer", required=True)
     review.add_argument("--reason", required=True)
     review.add_argument("--evidence", required=True, type=Path)
-    for sub in (plan, run, review):
+    recover = subs.add_parser("recover-terminal", help="seal an existing terminal checkpoint without rerunning")
+    recover.add_argument("--route-id", required=True)
+    recover.add_argument("--seed", required=True, type=int)
+    recover.add_argument("--mode", choices=tuple("ABCD"), required=True)
+    recover.add_argument("--attempt", required=True, type=int)
+    recover.add_argument("--evaluator-stopped", action="store_true", required=True,
+                         help="explicitly confirm that the original evaluator and its subprocesses are stopped")
+    for sub in (plan, run, review, recover):
         sub.add_argument("--run-dir", type=Path, required=True)
     args = parser.parse_args(argv)
     run_dir = args.run_dir.resolve()
@@ -734,6 +790,8 @@ def main(argv=None):
             if (args.limit is not None and args.limit < 1) or not 1 <= args.max_attempts <= 9999:
                 raise ValueError("positive run limit and 1..9999 total attempts required")
             result = _official_run(run_dir, args.limit, args.retry_technical, args.max_attempts)
+        elif args.action == "recover-terminal":
+            result = recover_terminal(run_dir, args.route_id, args.seed, args.mode, args.attempt)
         else:
             review_technical(run_dir, args.route_id, args.seed, args.mode, args.attempt, args.category, args.reason,
                              args.reviewer, args.evidence)

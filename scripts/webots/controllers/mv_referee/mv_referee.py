@@ -5,7 +5,8 @@ import json
 from math import atan2, cos, hypot, isfinite, sin
 import os
 from pathlib import Path
-from time import monotonic_ns
+import sys
+from time import monotonic, monotonic_ns, sleep
 
 
 _SCOPE = 'webots_local_physics'
@@ -180,7 +181,42 @@ def run(referee):
                         'progress_m':progress,'route_length_m':goal,'success':status=='goal',
                         'ego_xyz_m':ego_state['position_enu_m'],'minimum_clearance_by_actor_m':actor_minima,
                         'ground_truth':'Webots ENU poses and same-step shared ODE contacts; not agent input'})
+    if os.environ.get('MV_LOCKSTEP_TRACE_JOURNAL')=='1':
+        try:
+            _seal_driver_trace(attempt,frame)
+        except (OSError,ValueError) as error:
+            print(f'Could not seal terminal driver trace: {error}',file=sys.stderr,flush=True)
+            referee.simulationQuit(2)
+            return
     referee.simulationQuit(0)
+
+
+def _seal_driver_trace(attempt, frame, *, wait_s=8.):
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'mv_driver'))
+    from trace_journal import recover_journal
+
+    deadline=monotonic()+wait_s
+    while True:
+        try:
+            rows=recover_journal(attempt/'driver-events.jsonl').rows
+        except FileNotFoundError:
+            rows=[]
+        if len(rows)>frame:
+            raise ValueError('Driver advanced beyond the referee terminal frame')
+        if len(rows)==frame and (frame==1 or (rows[-2].get('next_sensor') or {}).get('frame_id')==frame):
+            break
+        if monotonic()>=deadline:
+            raise ValueError('No matching terminal capture and previous control readback')
+        sleep(.025)
+    # The final sensor receipt is real; no command can have affected a tick after it.
+    rows[-1].update(command={'kind':'none','id':None,'origin':'none','values':None,'applied_ns':None,'source_frame_id':None},
+                    status='terminal_capture',command_applied=False,wire_sha256=None,wire_exchange_ns=None,
+                    transport_status=None,dropped=False)
+    for name in ('actuator','actuator_readback','next_sensor','wire_status'):
+        rows[-1].pop(name,None)
+    with (attempt/'trace.jsonl').open('x',encoding='utf-8') as stream:
+        for row in rows:
+            _record(stream,row)
 
 
 if __name__ == '__main__':

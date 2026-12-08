@@ -1,14 +1,19 @@
 """Exercise the matrix with a fake evaluator; no CARLA, models, or hardware."""
 
+import fcntl
 import json
 from pathlib import Path
+import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 from study import matrix
+from study.route_attempts import Route, load_episode
 
 
 FAKE_EVALUATOR = '''
@@ -27,6 +32,13 @@ checkpoint = Path(args.checkpoint)
 assert 'attempt-' in checkpoint.parent.name
 assert str(checkpoint.parent / 'trace.jsonl') == os.environ['MV_STUDY_TRACE']
 Path(os.environ['MV_STUDY_TRACE']).write_text(json.dumps({'fixture': True, 'mode': mode, 'tm_seed': int(args.traffic_manager_seed)}) + '\\n')
+if os.environ.get('FIXTURE_READY'):
+    import time
+    Path(os.environ['FIXTURE_READY']).touch()
+    until = time.monotonic() + 10
+    release = Path(os.environ['FIXTURE_RELEASE'])
+    while not release.exists() and time.monotonic() < until:
+        time.sleep(.02)
 if mode == 'C' and checkpoint.parent.name == 'attempt-0001':
     print('synthetic preemption; not an agent outcome')
     sys.exit(12)
@@ -147,6 +159,106 @@ class MatrixTest(unittest.TestCase):
         matrix._run_plan(self.root, self.manifest, self.config, limit=1, retry_technical=True)
         self.assertEqual(matrix._json(self.episode / "A/attempt-0002/attempt.json")["status"], "completed")
         self.assertEqual(matrix._json(first), finding)
+
+    def test_recover_terminal_contact_does_not_restart_or_claim_verified_trace(self):
+        matrix._run_plan(self.root, self.manifest, self.config, limit=2)
+        target = self.episode / "B/attempt-0001"
+        sealed = target / "attempt.json"
+        sealed.unlink()
+        self._use_frozen_recovery_manifest()
+        saved = (target / "evaluator.json").read_bytes()
+        with patch.object(matrix.subprocess, "run") as process:
+            result = matrix.recover_terminal(self.root, "3255", 4, "B", 1)
+        process.assert_not_called()
+        self.assertEqual(result["status"], "agent_failure")
+        metadata = matrix._json(sealed)
+        self.assertIsNone(metadata["exit_code"])
+        self.assertEqual(metadata["evaluator_sha256"], matrix.sha256(target / "evaluator.json"))
+        self.assertIn("recovered_utc", metadata)
+        self.assertNotIn("finished_utc", metadata)
+        self.assertEqual((target / "evaluator.json").read_bytes(), saved)
+        route = Route("3255", "Town13", ("ParkingCrossingPedestrian",), True, False)
+        record = load_episode(self.root, route, 4, "B")
+        self.assertTrue(record.outcome.contacted)
+        self.assertEqual(record.representative.trace_integrity, "recovered_without_process_exit")
+        with self.assertRaisesRegex(ValueError, "cannot replace"):
+            matrix.recover_terminal(self.root, "3255", 4, "B", 1)
+        resumed = matrix._run_plan(self.root, self.manifest, self.config, limit=1, retry_technical=True)
+        self.assertEqual(resumed["skipped_terminal"], 2)
+        self.assertFalse((self.episode / "B/attempt-0002").exists())
+
+    def test_recovery_refuses_incomplete_or_wrong_seed_invocation(self):
+        matrix._run_plan(self.root, self.manifest, self.config)
+        target = self.episode / "C/attempt-0001"
+        (target / "attempt.json").unlink()
+        exemplar = self.episode / "A/attempt-0001/evaluator.json"
+        outcome = matrix._json(exemplar)
+        outcome["_checkpoint"]["progress"] = [0, 1]
+        (target / "evaluator.json").write_text(json.dumps(outcome))
+        self._use_frozen_recovery_manifest()
+        with self.assertRaisesRegex(ValueError, "terminal evaluator record"):
+            matrix.recover_terminal(self.root, "3255", 4, "C", 1)
+        (target / "evaluator.json").write_bytes(exemplar.read_bytes())
+        start = matrix._json(target / "start.json")
+        start["command"][start["command"].index("--traffic-manager-seed") + 1] = "3"
+        (target / "start.json").write_text(json.dumps(start))
+        with self.assertRaisesRegex(ValueError, "invocation"):
+            matrix.recover_terminal(self.root, "3255", 4, "C", 1)
+        self.assertFalse((target / "attempt.json").exists())
+
+    def _use_frozen_recovery_manifest(self):
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps({**self.manifest, "scope": "official_bench2drive",
+                                    "qualification": {**self.config, "status": "official_ready"}}))
+        matrix._write_once(path.with_name("manifest-integrity.json"), {"manifest_sha256": matrix.sha256(path)})
+
+    def test_evaluator_keeps_run_and_installation_locks_after_runner_exit(self):
+        launcher = self.root / "CarlaUE4.sh"
+        launcher.touch()
+        ready = self.root / "ready"
+        release = self.root / "release"
+        self.config["evaluator_env"].update(FIXTURE_READY=str(ready), FIXTURE_RELEASE=str(release))
+        config_file = self.root / "fixture-config.json"
+        matrix._write_once(config_file, self.config)
+        runner = self.root / "runner.py"
+        runner.write_text(
+            "import fcntl, sys\n"
+            "from pathlib import Path\n"
+            "from study.matrix import _json, _lock, _run_plan\n"
+            "root = Path(sys.argv[1])\n"
+            "with _lock(root) as run_lock, (root / 'CarlaUE4.sh').open('rb') as carla_lock:\n"
+            "    fcntl.flock(carla_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "    _run_plan(root, _json(root / 'manifest.json'), _json(root / 'fixture-config.json'),\n"
+            "              limit=1, lock_fds=(run_lock.fileno(), carla_lock.fileno()))\n"
+        )
+        env = {**os.environ, "PYTHONPATH": str(Path(matrix.__file__).resolve().parents[1])}
+        proc = subprocess.Popen([sys.executable, runner, self.root], env=env)
+        try:
+            cutoff = time.monotonic() + 5
+            while not ready.is_file() and proc.poll() is None and time.monotonic() < cutoff:
+                time.sleep(.02)
+            self.assertTrue(ready.is_file())
+            proc.kill()
+            self.assertNotEqual(proc.wait(timeout=5), 0)
+            with self.assertRaises(BlockingIOError), matrix._lock(self.root):
+                self.fail("runner lock was released while evaluator was alive")
+            with launcher.open("rb") as second, self.assertRaises(BlockingIOError):
+                fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            release.touch()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        cutoff = time.monotonic() + 5
+        while True:
+            try:
+                with matrix._lock(self.root), launcher.open("rb") as second:
+                    fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= cutoff:
+                    self.fail("locks remained held after evaluator finished")
+                time.sleep(.02)
 
     def test_lock_and_write_once(self):
         with matrix._lock(self.root):

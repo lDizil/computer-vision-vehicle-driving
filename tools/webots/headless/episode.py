@@ -50,9 +50,25 @@ def main(argv=None):
         ipc = Path('/tmp/mv-wb')
         ipc.mkdir(mode=0o700)
         environ['WEBOTS_TMPDIR'] = str(ipc)
+        journal=manifest['stand'].get('driver_trace_protocol')=='terminal-journal-v1'
+        if journal:
+            environ['MV_LOCKSTEP_TRACE_JOURNAL']='1'
+        else:
+            environ.pop('MV_LOCKSTEP_TRACE_JOURNAL',None)
         status = study._launch(manifest, route, args.seed, args.mode, 1, attempt)
+        if journal and status in study.TERMINAL:
+            verify_terminal_trace(manifest, route, args.seed, args.mode, attempt)
     print(json.dumps({'scope':'webots_local_linux','mode':args.mode,'route':args.route,'seed':args.seed,'status':status}))
     return 0
+
+
+def verify_terminal_trace(manifest, route, seed, mode, attempt):
+    episode=study._record(attempt,route,seed,mode,1)
+    rows,_,verified,status=study._driver_info(episode,manifest)
+    if (episode.get('exit_code')!=0 or not verified or status!='valid_trace' or not rows
+            or len(rows)!=episode['referee_frames'] or rows[-1].get('status')!='terminal_capture'
+            or (len(rows)>1 and (rows[-2].get('next_sensor') or {}).get('frame_id')!=rows[-1]['frame_id'])):
+        raise ValueError('Terminal driver evidence does not match the recorded physical outcome')
 
 
 def verify_display():

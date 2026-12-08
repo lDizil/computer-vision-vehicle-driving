@@ -169,9 +169,10 @@ def _save_images(Image, directory, image_log, frame, digest, names, bgra, hashes
 
 
 class DecisionLink:
-    def __init__(self,supervisor,paced):
+    def __init__(self,supervisor,paced,journal=None):
         self.supervisor=supervisor
         self.paced=paced
+        self.journal=journal
         self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='mv-webots-wire') if paced else None
         self.pending=None
         self.slots={}
@@ -181,6 +182,8 @@ class DecisionLink:
         self.count+=1
         opened=monotonic_ns()
         deadline=opened/1e9 + (60. if self.count==1 else 12.)
+        if self.journal is not None:
+            self.journal.request_begin(packet.stamp.frame,packet.sha256,opened)
         reply=self.supervisor.exchange(packet,deadline_s=deadline)
         return packet,reply,opened,monotonic_ns()
 
@@ -189,6 +192,9 @@ class DecisionLink:
         row=self.slots.pop(packet.stamp.frame)
         row.update(wire_exchange_ns={'opened':opened,'received':received},wire_status=reply.status,
                    transport_status=self.supervisor.retired_reason)
+        if self.journal is not None:
+            self.journal.request_end(packet.stamp.frame,packet.sha256,received,reply.status,
+                                     self.supervisor.retired_reason)
         return value
 
     def sample(self,packet,record):
@@ -254,6 +260,9 @@ def run():
     if mode!='P' and not paced and stride!=HISTORY_TICKS:
         raise ValueError('This route profile pins model sampling to the 0.5 s capture history')
     save_images=os.environ.get('MV_WEBOTS_SAVE_IMAGES','1')=='1'
+    journal_enabled=os.environ.get('MV_LOCKSTEP_TRACE_JOURNAL')=='1'
+    if journal_enabled and paced:
+        raise ValueError('This journal profile is for synchronous lockstep episodes only')
     if mode not in ('P','A','B','C','D') or not 0<=seed<=1_000_000 or paced and mode not in ('A','D'):
         raise ValueError('Expected probe P, lockstep A/B/C/D, or independent A/D')
     # No scenario geometry/state, actor metadata, evaluator file or labels
@@ -291,6 +300,11 @@ def run():
     session='mv-webots-local-r2027a'
     link=None
     with ExitStack() as stack:
+        journal=None
+        if journal_enabled:
+            from trace_journal import TraceJournal
+
+            journal=stack.enter_context(TraceJournal(output/'driver-events.jsonl'))
         image_log=stack.enter_context((output/'images.jsonl').open('x',encoding='utf-8'))
         if mode!='P':
             manifest=Path(os.environ['MV_WEBOTS_WORKER_MANIFEST']).resolve(strict=True)
@@ -307,7 +321,7 @@ def run():
                 launch = [sys.executable, '-I', '-B', str(repo/'tools/webots/headless/wire_relay.py')]
             log=stack.enter_context((output/'worker.log').open('xb'))
             sov=stack.enter_context(FrameSupervisor(launch,allow_steering=True,stderr_file=log))
-            link=DecisionLink(sov,paced)
+            link=DecisionLink(sov,paced,journal)
             stack.callback(link.drain)
         main_origin=None
         previous_row=None
@@ -343,7 +357,11 @@ def run():
             # observations supplied to navigation/model plus visible inputs.
             digest=sha256(_json_bytes([hashes, capture.pose_ue,capture.motion_ue,row['route_intent']])).hexdigest()
             row['observation_sha256']=digest
+            if journal is not None:
+                journal.capture(row)
             _note_applied(previous_row,row,driver)
+            if journal is not None and previous_row is not None:
+                journal.readback(previous_row)
             if save_images and frame in IMAGE_TICKS:
                 _save_images(Image,directory,image_log,frame,digest,CAMERA_NAMES,pixels,hashes,1600,900)
             if mode=='P':
@@ -388,10 +406,14 @@ def run():
             row['command']={'kind':kind,'origin':origin,'id':held_id if kind!='protective' else f'protective-{frame}',
                             'values':[last[1],last[2],last[0]],'applied_ns':monotonic_ns(),
                             'source_frame_id':source_frame if kind!='protective' else None}
+            if journal is not None:
+                journal.issued(row)
             trace.append(row)
             previous_row=row
         else:
             termination='controller_tick_limit'
+    if journal_enabled:
+        return  # The referee seals the measured prefix before asking Webots to quit.
     with (output/'trace.jsonl').open('x',encoding='utf-8') as stream:
         for row in trace:
             _write_line(stream,row)

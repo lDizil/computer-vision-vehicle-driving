@@ -71,6 +71,8 @@ def analyze(run: Path, output: Path) -> dict:
                     trace = RouteTrace("no_attempt")
                 elif attempt.trace_integrity == "checksum_mismatch":
                     trace = RouteTrace("trace_checksum_mismatch")
+                elif attempt.trace_integrity == "recovered_without_process_exit":
+                    trace = RouteTrace("recovered_terminal_without_process_exit")
                 elif plan.qualified_matrix and attempt.trace_integrity != "verified":
                     trace = RouteTrace("trace_integrity_unverified")
                 else:

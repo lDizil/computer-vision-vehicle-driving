@@ -45,6 +45,8 @@ def snapshot(state, out):
             evidence=folder/name
             if evidence.is_file():
                 copy(state,out,where/name)
+        if plan['stand'].get('driver_trace_protocol')=='terminal-journal-v1' and (folder/'driver-events.jsonl').is_file():
+            copy(state,out,where/'driver-events.jsonl')
         for name,expected in record['artifacts'].items():
             if name not in RECORDS or sha256((out/where/name).read_bytes()).hexdigest()!=expected:
                 raise ValueError(f'Finalized attempt was changed: {where/name}')

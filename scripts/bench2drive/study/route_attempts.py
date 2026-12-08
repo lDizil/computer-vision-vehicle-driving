@@ -213,6 +213,8 @@ def _read_attempt(path: Path, route: Route, seed: int, mode: str, number: int) -
                 raise ValueError(evaluator_error or "evaluator terminal outcome does not match attempt metadata")
             result_trace_integrity = (trace_integrity if log_integrity == "verified" and artifacts.get("evaluator.log")
                                       else "unverified_metadata")
+            if raw.get("recovered_utc"):
+                result_trace_integrity = "recovered_without_process_exit"
             return Attempt(path, number, status, result.reason, result, result_trace_integrity)
         if status == "technical_failure":
             if raw.get("failure_stage") == "spawn" and digest is None and raw.get("exit_code") is None:
