@@ -1,0 +1,2 @@
+https://download-r2.pytorch.org/whl/cpu/torch-2.8.0%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl 8f81dedb4c6076ec325acc3b47525f9c550e5284a18eae1d9061c543f7b6e7de torch-2.8.0+cpu-cp313-cp313-manylinux_2_28_x86_64.whl
+https://download-r2.pytorch.org/whl/cpu/torchvision-0.23.0%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl dea90a67d60a5366b0358a0b8d6bf267805278697d6fd950cf0e31139e56d1be torchvision-0.23.0+cpu-cp313-cp313-manylinux_2_28_x86_64.whl

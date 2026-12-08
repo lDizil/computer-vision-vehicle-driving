@@ -1,0 +1,322 @@
+--- a/scripts/webots/study.py
++++ b/scripts/webots/study.py
+@@ -63,6 +63,9 @@
+ _COMPARISONS = tuple(f'{alt}-{base}' for alt,base in COMPARISONS)
+ _ARTIFACTS = ('start.json', 'webots.log', 'worker.log', 'trace.jsonl', 'referee.jsonl', 'evaluator.json',
+               'driver-status.json', 'timing-profile.json', 'images.jsonl', 'project/worlds/episode.wbt')
++_STARTUP_VERDICT = 'startup-verdict.json'
++_STARTUP_STACK = ('QScreen::geometry() const', 'WbGuiApplication::setup()', 'WbGuiApplication::exec()', 'main')
++_EMPTY_LOG_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
+
+ def _when():
+@@ -324,15 +327,19 @@
+     return {**env, **chosen}, chosen
+
+
+-def _launch(m, route, seed, mode, number, attempt):
++def _launch(m, route, seed, mode, number, attempt, *, original_start=None, startup_verdict_sha=None):
+     attempt.mkdir(parents=True)
+     identity = _identity(route, seed, mode, number)
+     path = _materialize(attempt, route, seed, m['files']['interpreter']['path'], m['bindings']['proto_root'])
+     env, chosen = _controller_env(m, route, seed, mode, attempt)
+     command = [m['files']['webots']['path'], *m['command_policy']['flags'], str(path)]
++    effective_world_sha = file_sha256(path)
++    if original_start is not None:
++        _same_start(original_start, command, chosen, effective_world_sha, attempt)
+     started = monotonic()
+-    write_json(attempt / 'start.json', {**identity, 'world_sha256': file_sha256(path),
+-               'command': command, 'controller_env': chosen, 'started_utc': _when()})
++    write_json(attempt / 'start.json', {**identity, 'world_sha256': effective_world_sha,
++               'command': command, 'controller_env': chosen, 'started_utc': _when(),
++               **({'startup_verdict_sha256': startup_verdict_sha} if startup_verdict_sha else {})})
+     code = None
+     reason = 'no_terminal_referee_record'
+     status = 'incomplete'
+@@ -381,8 +388,198 @@
+ def _identity(route, seed, mode, number):
+     return {'schema_version': 1, 'scope': SCOPE, 'route_id': route['route_id'], 'scenario': route['scenario'],
+             'seed': seed, 'mode': mode, 'attempt': number}
++
++
++def _startup_attempt(attempt, record, route, seed, mode):
++    expected = _identity(route, seed, mode, 1)
++    if (record.get('status') != 'incomplete' or record.get('exit_code') != -signal.SIGSEGV
++            or record.get('reason') != 'no_terminal_referee_record' or not _number(record.get('duration_wall_s'))
++            or not 0 < record['duration_wall_s'] <= 2.):
++        raise ValueError('only the exact early SIGSEGV with no outcome can be separately adjudicated')
++    pins = record['artifacts']
++    if set(pins) != {'start.json', 'webots.log', 'project/worlds/episode.wbt'} or pins['webots.log'] != _EMPTY_LOG_SHA256:
++        raise ValueError('the original attempt must be sealed before any controller outputs exist')
++    if any((attempt/name).exists() or (attempt/name).is_symlink()
++           for name in ('worker.log','trace.jsonl','referee.jsonl','evaluator.json','driver-status.json',
++                        'timing-profile.json','images.jsonl','images','calibration.json')):
++        raise ValueError('started controller or referee data cannot be excluded from a route outcome')
++    start = read_json(attempt/'start.json')
++    if any(type(start.get(k)) is not type(v) or start[k] != v for k,v in expected.items()):
++        raise ValueError('original launch receipt has a different identity')
++    if start['world_sha256'] != pins['project/worlds/episode.wbt']:
++        raise ValueError('original world file is not bound to launch')
++    return start
++
++
++def _utc(value):
++    parsed = datetime.fromisoformat(value)
++    if parsed.utcoffset() is None:
++        raise ValueError('crash evidence timestamps must be timezone aware')
++    return parsed.astimezone(timezone.utc)
++
++
++def _validate_startup_witness(witness, record, start):
++    if (witness.get('process') != Path(start['command'][0]).name or witness.get('signal') != 'SIGSEGV'
++            or witness.get('exception_type') != 'EXC_BAD_ACCESS' or tuple(witness.get('fault_stack',())) != _STARTUP_STACK
++            or witness.get('pid_matching') != 'time_and_executable_signature_only_launcher_did_not_log_child_pid'
++            or witness.get('executable_path_match') not in ('exact', 'macos_private_tmp_masked')):
++        raise ValueError('the OS witness does not identify this Webots GUI startup signature')
++    sha256(witness.get('crash_report_sha256'), 'macOS crash report')
++    if type(witness.get('pid')) is not int or witness['pid'] < 1:
++        raise ValueError('macOS witness has no process record')
++    first, last = _utc(start['started_utc']), _utc(record['finalized_utc'])
++    launched, captured = _utc(witness['process_launch_utc']), _utc(witness['capture_time_utc'])
++    if (not first <= launched <= captured or not -1. <= (captured-last).total_seconds() <= 1.
++            or not 0 <= (launched-first).total_seconds() <= 1.5):
++        raise ValueError('macOS process times are not inside this original launching second')
++    lifetime = (captured-launched).total_seconds()
++    if not 0 < lifetime <= 2. or abs(lifetime - record['duration_wall_s']) > .15:
++        raise ValueError('macOS crash lifetime does not match the Webots subprocess receipt')
+
+
++def _read_ips(path, requested_sha, record, start):
++    if path.is_symlink() or path.suffix != '.ips' or not path.is_file() or path.stat().st_size > 2_000_000:
++        raise ValueError('use a bounded original macOS .ips crash file, not a copied stack excerpt')
++    raw = path.read_bytes()
++    from hashlib import sha256 as sha_bytes
++
++    if sha_bytes(raw).hexdigest() != requested_sha:
++        raise ValueError('the original macOS crash report SHA-256 does not match the supplied digest')
++    first, tail = raw.decode('utf-8').split('\n',1)
++    header, crash = json.loads(first), json.loads(tail)
++    if header.get('app_name') != 'webots' or crash.get('procName') != 'webots':
++        raise ValueError('the OS crash report is not for the frozen executable')
++    binary = start['command'][0]
++    source = crash.get('procPath')
++    if source == binary:
++        path_proof = 'exact'
++    elif source == '/private/tmp/*/Webots.app/Contents/MacOS/webots' and re.fullmatch(
++            r'/private/tmp/[A-Za-z0-9._-]+/Webots\.app/Contents/MacOS/webots',binary):
++        path_proof = 'macos_private_tmp_masked'
++    else:
++        raise ValueError('the crashed executable path does not match the frozen binary')
++    stack = crash['threads'][crash['faultingThread']]['frames']
++    witness = {'process':'webots','signal':crash['exception']['signal'],'exception_type':crash['exception']['type'],
++               'fault_stack':[frame.get('symbol') for frame in stack[:4]], 'crash_report_sha256': requested_sha,
++               'executable_path_match':path_proof,'pid':crash['pid'],
++               'pid_matching':'time_and_executable_signature_only_launcher_did_not_log_child_pid',
++               'process_launch_utc':datetime.strptime(crash['procLaunch'],'%Y-%m-%d %H:%M:%S.%f %z').astimezone(timezone.utc).isoformat(),
++               'capture_time_utc':datetime.strptime(crash['captureTime'],'%Y-%m-%d %H:%M:%S.%f %z').astimezone(timezone.utc).isoformat()}
++    _validate_startup_witness(witness, record, start)
++    return witness
++
++
++def _bindings(attempt, record, frozen_sha):
++    return {'manifest_sha256': frozen_sha, 'attempt_sha256': file_sha256(attempt/'attempt.json'),
++            'start_sha256': record['artifacts']['start.json'], 'log_sha256': record['artifacts']['webots.log'],
++            'world_sha256': record['artifacts']['project/worlds/episode.wbt']}
++
++
++def _check_written_verdict(attempt, record, route, seed, mode, frozen_sha):
++    path = attempt/_STARTUP_VERDICT
++    if path.is_symlink() or not path.is_file() or path.stat().st_size > 16_384:
++        raise ValueError('invalid startup verdict file')
++    raw = read_json(path)
++    start = _startup_attempt(attempt, record, route, seed, mode)
++    identity = _identity(route, seed, mode, 1)
++    if (any(type(raw.get(k)) is not type(v) or raw[k] != v for k,v in identity.items())
++            or raw.get('category') != 'webots_qscreen_pre_controller' or raw.get('retry_limit') != 1
++            or raw.get('bindings') != _bindings(attempt, record, frozen_sha)
++            or not isinstance(raw.get('reviewer'), str) or not 1 <= len(raw['reviewer'].strip()) <= 80):
++        raise ValueError('startup verdict identity/pins differ from the original frozen attempt')
++    _validate_startup_witness(raw['witness'],record,start)
++    return file_sha256(path)
++
++
++def _same_start(before, command, chosen, world_sha, attempt):
++    if (not isinstance(before['command'], list) or not isinstance(command,list)
++            or before['command'][:-1] != command[:-1] or before['world_sha256'] != world_sha):
++        raise ValueError('attested retry must use the exact frozen world and app invocation')
++    previous_dir = attempt.parent/'attempt-0001'
++    if (before['command'][-1] != str(previous_dir/'project/worlds/episode.wbt')
++            or command[-1] != str(attempt/'project/worlds/episode.wbt')):
++        raise ValueError('attested retry changed the expected world path layout')
++    replacements = {'MV_WEBOTS_ATTEMPT':'','HOME':'home','CFFIXED_USER_HOME':'home',
++                    'XDG_CONFIG_HOME':'home/.config','XDG_CACHE_HOME':'home/.cache','TMPDIR':'home/tmp'}
++    expected = dict(before['controller_env'])
++    for key, path in replacements.items():
++        if expected.get(key) != str(previous_dir/path):
++            raise ValueError('original environment is not isolated as declared')
++        expected[key] = str(attempt/path)
++    if chosen != expected:
++        raise ValueError('attested retry changed model mode, seed, environment or observations profile')
++
++
++def _check_attempt_two(second, first, route, seed, mode, verdict_sha):
++    completed = _record(second,route,seed,mode,2)
++    if completed.get('artifacts',{}).get('start.json') != file_sha256(second/'start.json'):
++        raise ValueError('startup retry has no sealed invocation; leave it unresolved')
++    raw = read_json(second/'start.json')
++    if raw.get('startup_verdict_sha256') != verdict_sha:
++        raise ValueError('new attempt has no matching pre-controller retry authorization')
++    identity = _identity(route, seed, mode, 2)
++    if any(type(raw.get(k)) is not type(v) or raw[k] != v for k,v in identity.items()):
++        raise ValueError('startup retry attempted a different mode, route or seed')
++    if file_sha256(second/'project/worlds/episode.wbt') != raw['world_sha256']:
++        raise ValueError('retry world differs from the original world bytes')
++    _same_start(read_json(first/'start.json'), raw['command'], raw['controller_env'], raw['world_sha256'], second)
++
++
++def _check_start_against_manifest(manifest, first, start):
++    world_path = first/'project/worlds/episode.wbt'
++    expected = [manifest['files']['webots']['path'], *manifest['command_policy']['flags'], str(world_path)]
++    if start['command'] != expected:
++        raise ValueError('original binary, mode, port or world changed from preregistration')
++    driver = start['controller_env']
++    expected_driver = {'MV_WEBOTS_ATTEMPT':str(first), 'MV_WEBOTS_REPO':str(REPO), 'MV_WEBOTS_PACED':'0',
++                       'MV_WEBOTS_MODE':start['mode'], 'MV_WEBOTS_SCENARIO':start['scenario'],
++                       'MV_WEBOTS_ROUTE_ID':start['route_id'], 'MV_WEBOTS_SEED':str(start['seed']),
++                       'MV_WEBOTS_OBSERVATION_STRIDE':str(manifest['stand']['model_observation_stride_ticks']),
++                       'MV_WEBOTS_WORKER_MANIFEST':(manifest['files']['worker_manifest'] or {}).get('path','')}
++    if any(driver.get(k) != v for k,v in expected_driver.items()):
++        raise ValueError('original model input binding differs from the frozen episode')
++
++
++def attest_startup_crash(run, route_id, seed, mode, crash_ips, crash_sha, reviewer, *, launch=False):
++    if not isinstance(reviewer,str) or not 1 <= len(reviewer.strip()) <= 80:
++        raise ValueError('provide the short label of the human/operator reviewing the independent crash report')
++    sha256(crash_sha,'independent crash report checksum')
++    with _lock(run):
++        manifest = _read_manifest(run)
++        _recheck(manifest)
++        if manifest['stand']['system'] != 'Darwin':
++            raise ValueError('this attestation only supports the native macOS Webots GUI startup signature')
++        matches = [r for r,s,m in _episodes(manifest) if (r['route_id'],s,m)==(route_id,seed,mode)]
++        if len(matches) != 1:
++            raise ValueError('expected one originally frozen scenario × seed × mode')
++        route, = matches
++        root, paths = _try_dirs(run, route, seed, mode)
++        if len(paths) != 1:
++            raise ValueError('attestation cannot replace an outcome or run more than one explicit retry')
++        first, = paths
++        record = _record(first,route,seed,mode,1)
++        start = _startup_attempt(first,record,route,seed,mode)
++        _check_start_against_manifest(manifest,first,start)
++        evidence = _read_ips(crash_ips,crash_sha,record,start)
++        frozen_sha = file_sha256(run/'manifest.json')
++        bindings = _bindings(first,record,frozen_sha)
++        verdict = {**_identity(route,seed,mode,1),'category':'webots_qscreen_pre_controller','retry_limit':1,
++                   'reviewer':reviewer.strip(),'bindings':bindings,'witness':evidence}
++        target = first/_STARTUP_VERDICT
++        if target.exists():
++            if {k:v for k,v in read_json(target).items() if k != 'recorded_utc'} != verdict:
++                raise ValueError('cannot replace an existing explicit retry verdict')
++        else:
++            write_json(target, {**verdict,'recorded_utc':_when()})
++        verdict_sha = _check_written_verdict(first,record,route,seed,mode,frozen_sha)
++        out = {'scope':SCOPE,'original_attempt':1,'original_status':'incomplete','retry_authorized':True,
++               'route_id':route_id,'mode':mode,'seed':seed,'verdict_sha256':verdict_sha}
++        if launch:
++            out.update(retry_attempt=2, retry_status=_launch(manifest,route,seed,mode,2,root/'attempt-0002',
++                                                           original_start=start, startup_verdict_sha=verdict_sha))
++        return out
++
++
+ def _bounded_rows(path):
+     if path.stat().st_size > _TRACE_SIZE_LIMIT:
+         raise ValueError(f'oversized local physics trace: {path.name}')
+@@ -483,10 +680,22 @@
+         return {'status': 'invalid', 'reason': str(exc), 'path': path}
+
+
+-def _load_terminal(root, route, seed, mode, paths):
++def _load_terminal(root, route, seed, mode, paths, *, frozen_sha=None):
+     records = [_record(path, route, seed, mode, n) for n,path in enumerate(paths,1)]
+     if not records:
+         return {'status': 'missing', 'reason': 'no_attempt', 'attempt_count': 0, 'path': root, 'attempts': []}
++    if (paths[0] / _STARTUP_VERDICT).exists() and frozen_sha is not None:
++        try:
++            resolution = _check_written_verdict(paths[0], records[0], route, seed, mode, frozen_sha)
++            if len(records) > 2:
++                raise ValueError('at most one attested pre-controller retry is admissible')
++            if len(records) == 2 and (paths[1]/'attempt.json').is_file():
++                _check_attempt_two(paths[1], paths[0], route, seed, mode, resolution)
++            records[0] = {**records[0], 'status': 'technical_failure', 'raw_attempt_status': 'incomplete',
++                          'reason': 'attested_webots_qscreen_startup', 'startup_verdict_sha256': resolution}
++        except (OSError, KeyError, TypeError, ValueError) as exc:
++            return {'status': 'invalid', 'reason': f'invalid attested retry: {exc}', 'path': root,
++                    'attempt_count': len(records), 'attempts': records}
+     terminal = next((i for i,e in enumerate(records) if e['status'] != 'technical_failure'), None)
+     result = (records[-1] if terminal is None or terminal == len(records)-1 else
+               {'status': 'invalid', 'reason': 'retry_after_started_or_terminal_attempt', 'path': root})
+@@ -808,17 +1017,18 @@
+
+ def analyze(run, output):
+     manifest = _read_manifest(run)
++    frozen_sha = file_sha256(run/'manifest.json')
+     outcomes, traces, episodes, attempts = {}, {}, [], []
+     for route, seed, mode in _episodes(manifest):
+         key = (route['route_id'], seed, mode)
+         root, paths = _try_dirs(run, route, seed, mode)
+-        outcome = _load_terminal(root, route, seed, mode, paths)
++        outcome = _load_terminal(root, route, seed, mode, paths, frozen_sha=frozen_sha)
+         outcomes[key] = outcome
+         trace = _driver_info(outcome, manifest)
+         traces[key] = trace
+         ep = {'route_id': route['route_id'], 'scenario': route['scenario'], 'seed': seed, 'mode': mode,
+               'tuning': route['tuning'], 'conflict_slice': route['conflict_slice']}
+-        fields = ('status','reason','attempt_count','exit_code','terminal_reason','contact','collision_types','success',
++        fields = ('status','raw_attempt_status','startup_verdict_sha256','reason','attempt_count','exit_code','terminal_reason','contact','collision_types','success',
+                   'first_contact_frame','progress_m','route_length_m','referee_frames','duration_wall_s')
+         episodes.append({**ep, **{k:outcome.get(k) for k in fields}, 'path': outcome['path'].relative_to(run).as_posix(),
+                          **_interventions(outcome, trace, mode)})
+@@ -831,7 +1041,7 @@
+     coverage = {'planned': len(episodes), 'with_terminal_referee_outcome': sum(counts[status] for status in TERMINAL),
+                 **{status: counts[status] for status in ALL_STATUS}, 'attempts': len(attempts),
+                 'declared_calibration_and_dev_always_excluded_from_holdout': sum(e['tuning'] for e in episodes)}
+-    result = {'schema_version': 1, 'scope': SCOPE, 'profile': manifest['profile'], 'manifest_sha256': file_sha256(run/'manifest.json'),
++    result = {'schema_version': 1, 'scope': SCOPE, 'profile': manifest['profile'], 'manifest_sha256': frozen_sha,
+               'stand': manifest['stand'], 'planned_seeds': manifest['seeds'], 'coverage': coverage,
+               'criteria': _criteria(paired, manifest['profile']), 'paired': paired, 'per_seed': by_seed,
+               'mode_metrics': _mode_metrics(episodes), 'secondary_holm_adjusted': adjusted,
+@@ -869,7 +1079,8 @@
+     plan = actions.add_parser('freeze', help='pin split, model and launcher before seeing results')
+     launch = actions.add_parser('run', help='resume pending preregistered episodes serially')
+     score = actions.add_parser('analyze', help='reproduce local episode, transition and bootstrap tables')
+-    for action in (plan, launch, score):
++    retry = actions.add_parser('attest-startup-crash', help='record a proven native pre-controller crash; optionally rerun this one key')
++    for action in (plan, launch, score, retry):
+         action.add_argument('--run', type=Path, required=True)
+     plan.add_argument('--profile', choices=PROFILES, required=True)
+     plan.add_argument('--webots-exe', type=Path, required=True)
+@@ -883,6 +1094,13 @@
+     launch.add_argument('--retry-technical', action='store_true', help='new attempt only after observed pre-spawn error')
+     launch.add_argument('--max-attempts', type=int, default=2)
+     score.add_argument('--output', type=Path)
++    retry.add_argument('--route-id', required=True)
++    retry.add_argument('--seed', type=int, required=True)
++    retry.add_argument('--mode', choices=(*MODES,'P'), required=True)
++    retry.add_argument('--crash-ips', type=Path, required=True)
++    retry.add_argument('--crash-sha256', required=True)
++    retry.add_argument('--reviewer', required=True)
++    retry.add_argument('--launch', action='store_true', help='execute this single approved retry after storing the verdict')
+     args = parser.parse_args(argv)
+     try:
+         run = args.run.resolve()
+@@ -892,6 +1110,9 @@
+                         'planned_episodes': m['planned_episodes']}
+         elif args.action == 'run':
+             response = run_plan(run, args.limit, args.retry_technical, args.max_attempts)
++        elif args.action == 'attest-startup-crash':
++            response = attest_startup_crash(run,args.route_id,args.seed,args.mode,args.crash_ips,
++                                            args.crash_sha256,args.reviewer,launch=args.launch)
+         else:
+             summary = analyze(run, args.output or run / 'analysis')
+             response = {'coverage': summary['coverage'], 'criteria': summary['criteria']}

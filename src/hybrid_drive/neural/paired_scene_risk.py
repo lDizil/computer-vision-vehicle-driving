@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 
+from hybrid_drive.contracts.sensors import ViewDirection
 from hybrid_drive.contracts.trajectory import Trajectory
 from hybrid_drive.fast.forecast_proposals import ForecastObject
 from hybrid_drive.fast.scene_payload import FastScene
@@ -20,6 +21,7 @@ class RiskRequest:
     features: SurroundFeatures
     scene: FastScene
     candidate_ids: tuple[str, ...]
+    camera_directions: tuple[ViewDirection, ...] | None = None
 
 
 class PairedSceneRisk(nn.Module):
@@ -49,7 +51,8 @@ class PairedSceneRisk(nn.Module):
             candidates = {item.candidate_id: item.trajectory for item in scene.plan.candidates}
             if not ids or len(ids) != len(set(ids)) or any(key not in candidates for key in ids):
                 raise ValueError("Expected unique candidate IDs in the bound Fast scene")
-            tokens = self.bridge(request.features, scene)
+            tokens = (self.bridge(request.features, scene) if request.camera_directions is None else
+                      self.bridge(request.features, scene, camera_directions=request.camera_directions))
             visible = {r.actor_id for r in tokens.records if r.kind == "actor" and r.valid}
             actors = tuple(box for box in scene.boxes if box.object_id in visible)
             counts.append(len(ids))

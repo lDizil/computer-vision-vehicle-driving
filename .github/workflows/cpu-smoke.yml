@@ -29,6 +29,11 @@ jobs:
             hybrid-drive:cpu python -m scripts.run_slow_replay --output /results/slow-replay.json
       - name: Exercise real upstream without network or datasets
         run: docker run --rm --init --cpus 1 --memory 2g --memory-swap 2g --network none hybrid-drive:cpu
+      - name: Verify the dataset-free Bench2Drive contracts and analysis
+        run: |
+          docker run --rm --init --cpus 2 --memory 3g --memory-swap 3g --network none \
+            -e PYTHONPATH=/workspace/src:/workspace/scripts/bench2drive \
+            hybrid-drive:cpu python -m pytest -q -p no:cacheprovider /workspace/scripts/bench2drive
       - name: Optimize the trainable reasoning core on a synthetic CPU fixture
         run: |
           mkdir -p "$RUNNER_TEMP/neural-core-results"

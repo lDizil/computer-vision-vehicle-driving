@@ -85,9 +85,13 @@ class SceneBridge(nn.Module):
         self.type_embeddings = nn.Parameter(torch.empty(3, prior_dim))
         nn.init.normal_(self.type_embeddings, std=0.02)
 
-    def forward(self, features: SurroundFeatures, scene: FastScene) -> BridgeTokens:
+    def forward(self, features: SurroundFeatures, scene: FastScene, *, camera_directions=None) -> BridgeTokens:
         maps = self._validate_context(features, scene)
-        actors, actor_records = self._actor_priors(features, scene)
+        directions = frozenset(SURROUND_ORDER) if camera_directions is None else frozenset(camera_directions)
+        if not directions or not directions <= set(SURROUND_ORDER):
+            raise ValueError('Expected an explicit subset of calibrated surround cameras')
+        indices = tuple(i for i, d in enumerate(SURROUND_ORDER) if d in directions)
+        actors, actor_records = self._actor_priors(features, scene, indices)
         poses, pose_records, road, road_records = _candidate_inputs(scene)
         pose_tokens = self.trajectory_embedding(_finite_tensor(maps, poses)) + self.type_embeddings[1]
         road_tokens = self.road_embedding(_finite_tensor(maps, road)) + self.type_embeddings[2]
@@ -95,11 +99,12 @@ class SceneBridge(nn.Module):
         prior_mask = torch.tensor([[record.valid for record in records]], dtype=torch.bool, device=maps.device)
         priors = torch.cat((actors + self.type_embeddings[0], pose_tokens, road_tokens), dim=0)[None]
         priors = priors.masked_fill(~prior_mask[..., None], 0)
-        visual = maps.mean(dim=(-2, -1))
+        visual_mask = torch.tensor([[d in directions for d in SURROUND_ORDER]], device=maps.device)
+        visual = maps.mean(dim=(-2, -1)).masked_fill(~visual_mask[..., None], 0)
         if not torch.isfinite(priors).all() or not torch.isfinite(visual).all():
             raise ValueError("Bridge token output must be finite")
         return BridgeTokens(
-            priors, prior_mask, visual, torch.ones(visual.shape[:2], dtype=torch.bool, device=maps.device),
+            priors, prior_mask, visual, visual_mask,
             records, scene.content_sha256, scene.snapshot_sha256,
         )
 
@@ -134,18 +139,19 @@ class SceneBridge(nn.Module):
                              f"and {_MAX_POSES} poses per candidate")
         return maps
 
-    def _actor_priors(self, features: SurroundFeatures, scene: FastScene) -> tuple[Tensor, tuple[PriorRecord, ...]]:
+    def _actor_priors(self, features: SurroundFeatures, scene: FastScene, indices) -> tuple[Tensor, tuple[PriorRecord, ...]]:
         maps = features.feature_maps
         records, rois, image_indices, geometry = [], [], [], []
         for actor in scene.boxes:
-            selection = _select_camera(actor, features.calibrations)
+            selection = _select_camera(actor, tuple(features.calibrations[i] for i in indices))
             if selection is None:
                 records.append(PriorRecord("actor", False, 0.0, actor_id=actor.object_id))
                 rois.append((0., 0., 0., 0.))
                 image_indices.append(0)
                 geometry.append((0.,) * len(_ACTOR_FEATURES))
                 continue
-            index, roi = selection
+            visible_index, roi = selection
+            index = indices[visible_index]
             view = features.snapshot.views[index]
             records.append(PriorRecord(
                 "actor", True, 0.0, actor_id=actor.object_id, camera_name=view.calibration.name,

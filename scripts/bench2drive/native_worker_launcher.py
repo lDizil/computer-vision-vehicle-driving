@@ -20,10 +20,11 @@ from native_worker_factory import (
 
 
 _SANDBOX = "/usr/bin/sandbox-exec"
+_BWRAP = "/usr/bin/bwrap"
 _WORKER_OPTIONS = frozenset((
     "--session", "--rear-axle-in-actor-ue-m", "--pinhole-verified", "--reply-budget-s", "--slow-budget-s",
     "--same-frame-wait-s", "--paused-simulator", "--slow-mode", "--surface-lab-delivery-lag-s",
-    "--camera-profile", "--stereo-restart", "--trace-frames", "--steering-calibration", "--limit-slow-forward-effort",
+    "--camera-profile", "--stereo-restart", "--trace-frames", "--study-mode", "--study-audit-frame", "--study-seed", "--study-review-poll", "--study-capture-bank", "--steering-calibration", "--limit-slow-forward-effort",
 ))
 _SPARSE_DEPS = ("conv_module.py", "fpn.py", "resnet.py", "res_layer.py", "transformer.py")
 _SPARSE_OFFICIAL = (
@@ -35,7 +36,7 @@ _SPARSE_OFFICIAL = (
     )),
 )
 _SYSTEM_PREFIXES = tuple(map(Path, (
-    "/opt/homebrew/Cellar", "/Library/Frameworks", "/Library/Developer/CommandLineTools", "/usr",
+    "/opt/homebrew/Cellar", "/Library/Frameworks", "/Library/Developer/CommandLineTools", "/usr", "/opt",
 )))
 _PREFLIGHT = """
 import json
@@ -77,8 +78,9 @@ def run(args, worker_args):
     path = args.manifest[0]
     manifest, digest = read_manifest(path)
     runtime = manifest["runtime"]
-    support = _host_status(platform.system(), platform.machine(), runtime)
-    if not args.inventory and support != "eligible_platform":
+    linux = manifest.get("linux_candidate", False)
+    support = _host_status(platform.system(), platform.machine(), runtime, linux=linux)
+    if not args.inventory and support not in ("eligible_platform", "explicit_linux_candidate"):
         raise RuntimeError(_explain_host_failure(support))
 
     path = path.resolve(strict=True)
@@ -108,8 +110,9 @@ def run(args, worker_args):
     parent = args.scratch_parent[0] if args.scratch_parent else None
     if parent is not None and (not parent.is_absolute() or not parent.is_dir() or parent.is_symlink()):
         raise ValueError("Expected an absolute local scratch parent directory")
-    if not Path(_SANDBOX).is_file() or not os.access(_SANDBOX, os.X_OK):
-        raise RuntimeError("sandbox-exec is required; the launcher will not run without it")
+    executable = _BWRAP if linux else _SANDBOX
+    if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+        raise RuntimeError(f"{executable} is required; the launcher will not run without isolation")
     os.umask(0o077)
     scratch = Path(tempfile.mkdtemp(prefix="mv-native-worker-", dir=str(parent) if parent else None)).resolve()
     for name in ("home", "tmp", "cache", "pycache"):
@@ -120,27 +123,33 @@ def run(args, worker_args):
         child_args.extend(("-c", _PREFLIGHT))
     else:
         child_args.extend((str(repo / WORKER_PATH), *worker_args, "--factory", FACTORY))
-    profile = _darwin_profile(directories, artifacts, scratch)
-    print("MV_NATIVE_WORKER " + json.dumps({"manifest_sha256": digest, "scratch": str(scratch)}, sort_keys=True),
+    command = (_linux_command(directories, artifacts, scratch, python_path, child_args) if linux else
+               [_SANDBOX, "-p", _darwin_profile(directories, artifacts, scratch), str(python_path), *child_args])
+    print("MV_NATIVE_WORKER " + json.dumps({"manifest_sha256": digest, "scratch": str(scratch),
+                                            "host_profile": support}, sort_keys=True),
           file=sys.stderr, flush=True)
     # Keep one supervised PID: FrameSupervisor terminates its direct child, not a process group.
     os.chdir(str(scratch))
-    os.execve(_SANDBOX, [_SANDBOX, "-p", profile, str(python_path), *child_args], env)
+    os.execve(executable, command, env)
 
 
-def _host_status(system, machine, runtime):
-    if system != "Darwin" or machine != "arm64":
-        return "unqualified_host"
-    if (runtime["system"], runtime["machine"]) != (system, machine):
-        return "manifest_host_mismatch"
-    return "eligible_platform"
+def _host_status(system, machine, runtime, *, linux=False):
+    if linux:
+        if system != 'Linux' or machine not in ('x86_64','amd64'):
+            return "unqualified_host"
+        status = "explicit_linux_candidate"
+    else:
+        if system != "Darwin" or machine != "arm64":
+            return "unqualified_host"
+        status = "eligible_platform"
+    return status if (runtime["system"],runtime["machine"]) == (system,machine) else "manifest_host_mismatch"
 
 
 def _explain_host_failure(status):
     if status == "manifest_host_mismatch":
-        return "The declared model runtime does not match the Apple Silicon host"
-    return ("The pinned scene-bridge loader only supports Darwin/arm64; "
-            "use --inventory on other hosts. Linux launch is not qualified and has no unsandboxed fallback")
+        return "The declared model runtime does not match the selected host profile"
+    return ("The qualified profile is Darwin/arm64; use --inventory on other hosts. "
+            "Linux launch is not qualified: request the explicit isolated amd64 CPU candidate for qualification")
 
 
 def _read_scope(manifest, path, repo):
@@ -236,6 +245,29 @@ def _darwin_profile(directories, artifacts, scratch):
         + ' (deny file-read-data (regex #"/(labels|answers|evaluator-only|control120|\\.ssh|\\.aws)(/|$)")'
         ' (regex #"\\.(tgz|pkl|pickle)$"))'
     )
+
+
+
+def _linux_command(directories, artifacts, scratch, python_path, child_args):
+    # No host home, CARLA, evaluator results, network or GPU is passed to the
+    # CPU model process. GPU rendering belongs to the separate evaluator/host.
+    args = [_BWRAP, '--unshare-all', '--die-with-parent', '--new-session', '--proc', '/proc', '--dev', '/dev']
+    for value in ('/usr/lib', '/usr/lib64', '/usr/share/zoneinfo', '/etc/ld.so.cache', '/etc/localtime'):
+        if Path(value).is_file() or Path(value).is_dir():
+            args.extend(('--ro-bind', value, value))
+    for value in ('/lib','/lib64'):
+        path = Path(value)
+        if path.is_symlink():
+            args.extend(('--symlink', os.readlink(value), value))
+        elif path.is_dir():
+            args.extend(('--ro-bind', value, value))
+    # Pin a minimal Python distribution directory, not /usr or /opt as a whole.
+    system = Path(python_path).resolve()
+    paths = (*directories, *artifacts, system)
+    for path in dict.fromkeys(paths):
+        if not any(root != path and root in path.parents for root in directories):
+            args.extend(('--ro-bind',str(path),str(path)))
+    return [*args,'--bind',str(scratch),str(scratch),'--chdir',str(scratch),'--',str(python_path),*child_args]
 
 
 if __name__ == "__main__":

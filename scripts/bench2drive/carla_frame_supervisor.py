@@ -9,7 +9,8 @@ from numbers import Real
 from threading import Lock
 from time import monotonic
 
-from carla_wire import RawObservation, read_reply, resolve_reply, stop_reply, write_observation
+from carla_wire import (RawObservation, ReviewPoll, read_reply, resolve_reply, stop_reply,
+                        write_observation, write_review_poll)
 
 
 _MAX_WRITE = 64 * 1024
@@ -41,6 +42,7 @@ class FrameSupervisor:
         self._guard = Lock()
         self._allow_steering = allow_steering
         self._last_stamp = None
+        self._last_digest = None
         self._retired_reason = None
         self._worker = subprocess.Popen(tuple(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL if stderr_file is None else stderr_file, bufsize=0, close_fds=True, shell=False,
@@ -72,24 +74,44 @@ class FrameSupervisor:
         if not self._guard.acquire(blocking=False):
             return stop_reply(stamp, digest, 'no_decision')
         try:
-            return self._exchange(packet, float(deadline_s))
+            return self._exchange(packet, float(deadline_s), polling=False)
         finally:
             self._guard.release()
 
-    def _exchange(self, packet, deadline):
-        stamp, digest = packet.stamp, packet.sha256
+    def poll_review(self, poll, *, deadline_s):
+        if not isinstance(poll,ReviewPoll):
+            raise ValueError('Expected a typed review poll')
+        if not _valid_seconds(deadline_s) or monotonic() >= deadline_s:
+            return stop_reply(poll.stamp,poll.source_sha256,'deadline_expired')
+        if not self._guard.acquire(blocking=False):
+            return stop_reply(poll.stamp,poll.source_sha256,'review_pending')
+        try:
+            return self._exchange(poll,float(deadline_s),polling=True)
+        finally:
+            self._guard.release()
+
+    def _exchange(self, packet, deadline, *, polling):
+        stamp = packet.stamp
+        digest = packet.source_sha256 if polling else packet.sha256
         if monotonic() >= deadline:
             return stop_reply(stamp, digest, 'deadline_expired')
         if self._retired_reason is not None:
             return stop_reply(stamp, digest, 'no_decision')
         last = self._last_stamp
-        if last is not None and (stamp.session != last.session or stamp.frame <= last.frame or stamp.sim_us <= last.sim_us):
-            return stop_reply(stamp, digest, 'stale_frame')  # No bytes sent to the worker.
-        self._last_stamp = stamp
+        if polling:
+            if (stamp,digest) != (last,self._last_digest):
+                return stop_reply(stamp,digest,'stale_frame')
+        else:
+            if last is not None and (stamp.session!=last.session or stamp.frame<=last.frame or stamp.sim_us<=last.sim_us):
+                return stop_reply(stamp,digest,'stale_frame')
+            self._last_stamp,self._last_digest = stamp,digest
         try:
             with selectors.DefaultSelector() as selector:
                 stream = _DeadlinePipes(selector, self._worker, deadline)
-                write_observation(stream, packet)  # Stream the existing BGRA buffers, no 34 MB join.
+                if polling:
+                    write_review_poll(stream,packet)
+                else:
+                    write_observation(stream,packet)  # Stream existing BGRA, no 34 MB join.
                 stream.finish_request()
                 reply = read_reply(stream, allow_steering=self._allow_steering)
                 ended = stream.check_reply_tail() if reply is not None else True
@@ -99,6 +121,10 @@ class FrameSupervisor:
             if received > deadline:
                 self._retire('reply_deadline')
                 return stop_reply(stamp, digest, 'deadline_expired')
+            if (reply is not None and ((polling and reply.status=='candidate' and reply.lease is None)
+                    or (not polling and reply.status in ('review_pending','review_rejected')))):
+                self._retire('unexpected_reply_kind')
+                return stop_reply(stamp,digest,'no_decision')
             if reply is None:
                 self._retire('missing_reply')
             elif reply.stamp != stamp or reply.source_sha256 != digest:

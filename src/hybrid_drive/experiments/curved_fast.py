@@ -10,7 +10,7 @@ from hybrid_drive.contracts.planning import Candidate
 from hybrid_drive.contracts.sensors import CameraSnapshot
 from hybrid_drive.contracts.trajectory import Trajectory
 from hybrid_drive.fast.forecast_proposals import (
-    _PROFILES, _SCORE_SUBSTEPS, _TOUCH_TOL_M, _ordered_objects, _planning_profile_x, ProposalDiagnostic,
+    _BRAKING_REFINEMENT, _PROFILES, _SCORE_SUBSTEPS, _TOUCH_TOL_M, _ordered_objects, _planning_profile_x, ProposalDiagnostic,
 )
 from hybrid_drive.fast.pairwise_road_rank import rank_paired_road_candidates
 from hybrid_drive.fast.scene_fast_runtime import FastSceneResult, ROAD_MARGIN
@@ -72,7 +72,7 @@ def extend_scene(original: FastSceneResult, turn: TurnObservation, road_threshol
     source = {c.candidate_id:c for c in old_plan.candidates}
     if 'maintain' not in source:
         return original
-    arcs = tuple(_arc(source[name],turn) for name in _ARC_PROFILES if name in source)
+    arcs = tuple(curved_candidate(source[name],turn) for name in _ARC_PROFILES if name in source)
     arcs = tuple(c for c in arcs if c is not None)
     if not arcs or len(arcs)+len(old_plan.candidates)>8:
         return original
@@ -80,7 +80,7 @@ def extend_scene(original: FastSceneResult, turn: TurnObservation, road_threshol
     # object conflict takes precedence, then the existing road comparison.
     pool = (*arcs,*old_plan.candidates)
     plan = replace(old_plan,plan_id='observed-turn:'+old_plan.plan_id,candidates=pool)
-    diagnostics = (*_arc_diagnostics(arcs,source['maintain'],turn,original.scene.boxes,motion),*original.base.diagnostics)
+    diagnostics = (*curved_diagnostics(arcs,turn,original.scene.boxes,motion,maintain=source['maintain']),*original.base.diagnostics)
     order = sorted(range(len(pool)),key=lambda i:_priority(i,diagnostics[i]))
     ordered_plan = replace(plan,candidates=tuple(pool[i] for i in order))
     diagnostics = tuple(diagnostics[i] for i in order)
@@ -96,7 +96,7 @@ def extend_scene(original: FastSceneResult, turn: TurnObservation, road_threshol
     return replace(original,scene=scene,base=base,paired_road=rank)
 
 
-def _arc(candidate,turn):
+def curved_candidate(candidate, turn):
     poses = candidate.trajectory.poses
     if np.any(poses[:,1:]!=0.) or np.any(poses[:,0]<0.) or poses[-1,0]<.25:
         return None
@@ -114,15 +114,15 @@ def _arc_poses(distance,k):
     return np.column_stack((x,y,heading))
 
 
-def _arc_diagnostics(arcs,maintain,turn,actors,motion=None):
+def curved_diagnostics(arcs,turn,actors,motion,*,prefix='turn-', maintain=None):
     if not actors:
         return tuple(ProposalDiagnostic(c.candidate_id,None,None,0,()) for c in arcs)
     # Compare against the same sub-sample grid and motion as the straight
     # planner. A contact between stored poses must not disappear on a turn.
-    trajectory=maintain.trajectory
+    trajectory=(maintain or arcs[0]).trajectory
     times=np.arange(trajectory.num_poses*_SCORE_SUBSTEPS+1)*(trajectory.interval_s/_SCORE_SUBSTEPS)
     speed=trajectory.poses[0,0]/trajectory.interval_s if motion is None else max(0.,motion.vx_mps)
-    profiles=dict(_PROFILES)
+    profiles=dict((*_PROFILES,*_BRAKING_REFINEMENT))
     observed=_ordered_objects(actors)
     centers=np.array([a.center_xyz[:2] for a in observed])[:,None,:]
     velocities=np.array([a.velocity_xy for a in observed])[:,None,:]
@@ -131,7 +131,7 @@ def _arc_diagnostics(arcs,maintain,turn,actors,motion=None):
     extent=np.array([[a.size_wlh[1]/2,a.size_wlh[0]/2] for a in observed])
     diagnostics=[]
     for candidate in arcs:
-        distance=_planning_profile_x(times,speed,profiles[candidate.candidate_id.removeprefix('turn-')],
+        distance=_planning_profile_x(times,speed,profiles[candidate.candidate_id.removeprefix(prefix)],
                                      None if motion is None else motion.ax_mps2)
         poses=_arc_poses(distance,turn.curvature_m_inv)
         if not np.allclose(poses[_SCORE_SUBSTEPS::_SCORE_SUBSTEPS],candidate.trajectory.poses,atol=1e-10,rtol=0.):

@@ -86,6 +86,11 @@ class PlanarNavFixProducer:
             return NavSample(stamp, 'invalid_sensor')
         return self._advance(stamp, position, heading, velocity)
 
+    def local_waypoint(self, gps):
+        if self._origin is None:
+            raise RuntimeError('Initialize GNSS origin before projecting route waypoints')
+        return _relative_ue(self._origin, gps)
+
     def _observe_clock(self, stamp):
         if self._last_frame is not None and stamp.frame <= self._last_frame:
             raise ValueError('Duplicate or out-of-order navigation frame')

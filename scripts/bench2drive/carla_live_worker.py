@@ -12,7 +12,7 @@ from re import fullmatch
 import sys
 from time import monotonic, sleep
 
-from carla_wire import LOCAL_CAMERA_PROFILES, OVERLAP_LAB_PROFILES, RawObservation, lease_reply, read_observation, stop_reply, write_reply
+from carla_wire import LOCAL_CAMERA_PROFILES, OVERLAP_LAB_PROFILES, RawObservation, ReviewPoll, lease_reply, read_observation, read_study_request, stop_reply, write_reply
 
 
 _IDENTIFIER = r'[A-Za-z_][A-Za-z0-9_]*'
@@ -27,6 +27,7 @@ SLOW_MODES = ('fast', 'timed', *_FORWARD_MODES)
 _FORWARD_MAX_BUDGET = 1.
 _FORWARD_MAX_AGE = 6.
 _REACTION_LEAD = .5
+_STUDY_MODES = ('A','B','C','D')
 
 
 def load_object_time(factory_reference):
@@ -61,7 +62,8 @@ class BenchFrameWorker:
                  limits, reply_budget_s, slow_budget_s, same_frame_wait_s=0.,
                  paused_simulator=False, steering_profile=None, slow_mode='timed',
                  camera_profile='stock', stereo_restart=False, surface_lab_delivery_lag_s=0.,
-                 limit_slow_forward_effort=False):
+                 limit_slow_forward_effort=False, study_mode=None, study_audit_frame=None,
+                 study_capture_bank=False, study_review_poll=False):
         from carla_adapter import SensorHistory
         from carla_steering import SimulatorSteeringProfile
         from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
@@ -86,6 +88,9 @@ class BenchFrameWorker:
         if (type(stereo_restart) is not bool
                 or (stereo_restart and (slow_mode!='timed' or not self._wait))):
             raise ValueError('Stereo restart requires a verified synchronous current-frame diagnostic')
+        if (study_mode is not None and (study_mode not in _STUDY_MODES or slow_mode!='timed' or
+                stereo_restart or limit_slow_forward_effort or camera_profile!='stock')):
+            raise ValueError('Study mode uses the stock rig and no laboratory overrides')
         if slow_mode not in SLOW_MODES or (slow_mode!='timed' and (self._wait or paused_simulator)):
             raise ValueError('Only the timed mode may use same-frame waits')
         if type(limit_slow_forward_effort) is not bool or (limit_slow_forward_effort and
@@ -107,7 +112,23 @@ class BenchFrameWorker:
         self._history = SensorHistory(session=session,rear_axle_in_actor_ue_m=rear_axle_in_actor_ue_m,
                                       pinhole_verified=pinhole_verified,camera_profile=camera_profile)
         self._arbiter = SafetyArbiter(_LIMITS,_BRAKING)
-        if slow_mode=='timed':
+        self._study = study_mode
+        if (type(study_capture_bank) is not bool or type(study_review_poll) is not bool
+                or (study_capture_bank and study_mode is None)
+                or (study_review_poll and (study_mode not in ('C','D') or self._wait or paused_simulator))):
+            raise ValueError('Study polls require a nonblocking C/D profile; capture logging requires a study mode')
+        self._capture_bank = study_capture_bank
+        self._review_poll = study_review_poll
+        self._review_frame = None
+        self.last_review_trace = None
+        if study_audit_frame is not None and (study_mode!='A' or type(study_audit_frame) is not int or study_audit_frame<0):
+            raise ValueError('Input audit is a separate Fast-only offline diagnostic')
+        self._audit_frame = study_audit_frame
+        if study_mode is not None:
+            from study.policy import StudyPolicy
+
+            self._session = StudyPolicy(self._backend,study_mode,self._slow_budget)
+        elif slow_mode=='timed':
             self._session = LiveObjectTimeSession(self._backend,slow_budget_s=self._slow_budget,clock=monotonic,
                                                    stereo_restart=stereo_restart)
         elif slow_mode in _FORWARD_MODES:
@@ -131,15 +152,20 @@ class BenchFrameWorker:
         if not isinstance(packet,RawObservation):
             raise TypeError('Expected a complete verified camera packet')
         opened = monotonic()
+        if self._review_poll:
+            self._review_frame = None
+            self._session.invalidate_review()
         summary = {'mode': self._mode, 'session':packet.stamp.session, 'frame':packet.stamp.frame,
-                   'sim_us':packet.stamp.sim_us, 'source_sha256':packet.sha256}
+                   'sim_us':packet.stamp.sim_us, 'source_sha256':packet.sha256, 'worker_received_s':opened}
+        if self._study is not None:
+            summary.update(study_mode=self._study, route_intent=asdict(packet.route_intent) if packet.route_intent else None)
         reply = self._handle(packet,opened,summary)
         self.last_frame_trace = summary | {'status':reply.status,'control':reply.control,
                                            'worker_wall_s':monotonic()-opened}
         return reply
 
     def _handle(self,packet,opened,summary):
-        from carla_adapter import BoundDecision, nonexpanding_slow_control, translate_control
+        from carla_adapter import nonexpanding_slow_control
 
         deadline = opened+self._reply_budget
         stamp, digest = packet.stamp, packet.sha256
@@ -149,6 +175,8 @@ class BenchFrameWorker:
                 reason='deadline_expired'
             return stop_reply(stamp,digest,reason)
 
+        if packet.route_intent is not None and self._study is None:
+            return stop('no_decision')
         try:
             pair = self._history.accept(packet)
         except ValueError:
@@ -160,7 +188,7 @@ class BenchFrameWorker:
         current, previous = pair.current,pair.previous
         try:
             if previous is None or monotonic()>=deadline:
-                if self._mode=='timed':
+                if self._study is None and self._mode=='timed':
                     self._session.poll(now_sim_s=sim_s)
                 elif self._mode in _FORWARD_MODES:
                     self._session.discard()
@@ -168,13 +196,13 @@ class BenchFrameWorker:
                 if previous is None and monotonic()<deadline:
                     self._backend.prime_sensor_history(current.low)
                 return stop('no_decision')
-            selected,fast = self._choose(previous,current,sim_s,deadline,summary)
+            selected,fast = self._choose(previous,current,sim_s,deadline,summary,packet.route_intent)
+            if self._review_poll and summary.get('trigger') == 'launched':
+                self._review_frame = (current,opened,deadline,packet.route_intent is not None)
             if selected is None:
                 return stop('stale_plan')
             def translate(choice):
-                return translate_control(current,choice.plan,BoundDecision.for_frame(current,choice.arbitration),
-                                         opened_s=opened,now_s=monotonic(),deadline_s=deadline,limits=self._limits,
-                                         steering_profile=self._steering)
+                return self._translate(current,choice,opened,deadline,packet.route_intent is not None)
 
             expires=None
             chosen_id=None
@@ -192,10 +220,13 @@ class BenchFrameWorker:
             else:
                 reply=translate(selected)
                 used=selected.arbitration.slow
-                if self._mode in ('forward-zone',*_SHADOW_MODES) and used.used and reply.status in ('controller_scope','inadmissible'):
+                if ((self._study is not None and selected is not fast) or
+                    (self._mode in ('forward-zone',*_SHADOW_MODES) and used.used)) and reply.status in ('controller_scope','inadmissible'):
                     # The verified candidate can still be outside this controller's scope.
                     # Never turn a hypothesis into an unrequested full-brake command.
-                    summary['retired_slow']='zone_nomination_untranslatable' if self._mode=='forward-zone' else 'shadow_nomination_untranslatable'
+                    summary['retired_slow'] = ('study_nomination_untranslatable' if self._study is not None else
+                                                'zone_nomination_untranslatable' if self._mode=='forward-zone'
+                                                else 'shadow_nomination_untranslatable')
                     selected=fast
                     reply=translate(selected)
                     used=selected.arbitration.slow
@@ -247,11 +278,58 @@ class BenchFrameWorker:
             return stop('deadline_expired')
         return reply
 
-    def _choose(self,previous,current,sim_s,deadline,summary):
+    def _translate(self,current,choice,opened,deadline,route_guided):
+        from carla_adapter import BoundDecision, translate_control
+
+        return translate_control(current,choice.plan,BoundDecision.for_frame(current,choice.arbitration),
+                                 opened_s=opened,now_s=monotonic(),deadline_s=deadline,limits=self._limits,
+                                 steering_profile=self._steering,
+                                 allow_calibrated_zero_speed=self._study is not None and route_guided)
+
+    def poll(self, poll):
+        if not isinstance(poll,ReviewPoll) or not self._review_poll or self._closed:
+            raise ValueError('Expected an explicit pending study review poll')
+        summary = {'frame':poll.stamp.frame,'session':poll.stamp.session,'sim_us':poll.stamp.sim_us,
+                   'source_sha256':poll.source_sha256,'study_mode':self._study,'poll_received_s':monotonic()}
+
+        def finish(reply,status):
+            self.last_review_trace = summary | {'review_status':status,'control':reply.control,'status':reply.status}
+            return reply
+
+        frame = self._review_frame
+        if frame is None or (frame[0].stamp,frame[0].source_sha256)!=(poll.stamp,poll.source_sha256):
+            return finish(stop_reply(poll.stamp,poll.source_sha256,'review_rejected'),'source_retired')
+        current,opened,deadline,route_guided = frame
+        choices,status = self._session.poll_review(summary)
+        if choices is None:
+            if status != 'review_pending':
+                self._review_frame = None
+            outcome = 'review_pending' if status == 'review_pending' else 'review_rejected'
+            return finish(stop_reply(poll.stamp,poll.source_sha256,outcome),status)
+        self._review_frame = None
+        selected,fast = choices
+        preferred = self._translate(current,selected,opened,deadline,route_guided)
+        baseline = self._translate(current,fast,opened,deadline,route_guided)
+        expires = selected.arbitration.slow.request.deadline_monotonic_s
+        if (preferred.status!='candidate' or baseline.status!='candidate' or preferred.control==baseline.control
+                or monotonic()>=expires):
+            return finish(stop_reply(poll.stamp,poll.source_sha256,'review_rejected'),'untranslatable_or_expired')
+        summary.update(fast_choice_id=fast.arbitration.selection.candidate_id,
+                       selected_id=selected.arbitration.selection.candidate_id,expires_s=expires)
+        return finish(lease_reply(preferred,baseline,expires_s=expires,allow_steering=self._steering is not None),
+                      'authority_offered')
+
+    def _choose(self,previous,current,sim_s,deadline,summary,route_intent=None):
         from hybrid_drive.experiments.live_hybrid import OutOfPlanningEnvelope
         from hybrid_drive.experiments.live_timed_session import LiveFrameDecision
 
         pair=(previous.low,current.low,previous.high,current.high)
+        if self._study is not None:
+            selected,fast = self._session.advance(pair,deadline=deadline,wait_s=self._wait,trace=summary,
+                                                  route_intent=route_intent,input_audit=current.stamp.frame==self._audit_frame,
+                                                  capture_bank=self._capture_bank,continuous=self._review_poll)
+            summary['worker_status']=selected.worker_status
+            return selected,fast
         if self._mode=='fast':
             try:
                 ready=self._backend.prepare_fast(*pair[:2])
@@ -316,6 +394,17 @@ class BenchFrameWorker:
                 sleep(min(remaining,_POLL_S))
         return instant  # No timely supported change: independently validated Fast remains the applicable candidate.
 
+    def _loaded_model_receipt(self):
+        if self._study is not None:
+            from native_worker_factory import loaded_attestation
+
+            try:
+                receipt = loaded_attestation()
+            except RuntimeError:
+                return  # A local typed test double may have no native receipt.
+            sys.stderr.write('MV_LOADED_MODEL ' + json.dumps(receipt,sort_keys=True,allow_nan=False) + '\n')
+            sys.stderr.flush()
+
     def close(self):
         if not self._closed:
             self._closed=True
@@ -330,14 +419,19 @@ class BenchFrameWorker:
 
 
 def serve(source, sink, worker, *, trace_frames=False):
+    reader = read_study_request if worker._review_poll else read_observation
     while True:
-        packet = read_observation(source)
-        if packet is None:
+        request = reader(source)
+        if request is None:
             return
-        write_reply(sink,worker.handle(packet))
+        poll = isinstance(request,ReviewPoll)
+        reply = worker.poll(request) if poll else worker.handle(request)
+        write_reply(sink,reply)
         sink.flush()
         if trace_frames:
-            print('MV_FRAME_TRACE '+json.dumps(worker.last_frame_trace,sort_keys=True,allow_nan=False),file=sys.stderr,flush=True)
+            marker, record = ('MV_REVIEW_TRACE ',worker.last_review_trace) if poll else ('MV_FRAME_TRACE ',worker.last_frame_trace)
+            sys.stderr.write(marker+json.dumps(record,sort_keys=True,allow_nan=False)+'\n')
+            sys.stderr.flush()
 
 
 def _seconds(value, name, maximum):
@@ -377,9 +471,26 @@ def main(argv=None):
     parser.add_argument('--stereo-restart',action='store_true')
     parser.add_argument('--limit-slow-forward-effort',action='store_true')
     parser.add_argument('--trace-frames',action='store_true')
+    parser.add_argument('--study-mode',choices=_STUDY_MODES)
+    parser.add_argument('--study-seed',type=int,default=0)
+    parser.add_argument('--study-audit-frame',type=int)
+    parser.add_argument('--study-capture-bank',action='store_true')
+    parser.add_argument('--study-review-poll',action='store_true')
     parser.add_argument('--steering-calibration',nargs=4,type=float,metavar=('WHEELBASE_M','MAX_RAD','MIN_MPS','MAX_MPS'))
     args = parser.parse_args(argv)
+    if not 0 <= args.study_seed <= 2**32-1:
+        parser.error('Invalid study seed')
     with _wire_stdout() as sink:
+        if args.study_mode is not None:
+            import random
+
+            import numpy as np
+            import torch
+
+            random.seed(args.study_seed)
+            np.random.seed(args.study_seed)
+            torch.manual_seed(args.study_seed)
+            print('MV_STUDY_SEED '+str(args.study_seed),file=sys.stderr,flush=True)
         from carla_steering import SimulatorSteeringProfile
         from hybrid_drive.safety.kinematics import KinematicLimits
 
@@ -394,7 +505,10 @@ def main(argv=None):
                 steering_profile=steering,slow_mode=args.slow_mode,
                 camera_profile=args.camera_profile,stereo_restart=args.stereo_restart,
                 surface_lab_delivery_lag_s=args.surface_lab_delivery_lag_s,
-                limit_slow_forward_effort=args.limit_slow_forward_effort) as worker:
+                limit_slow_forward_effort=args.limit_slow_forward_effort,study_mode=args.study_mode,
+                study_audit_frame=args.study_audit_frame,study_capture_bank=args.study_capture_bank,
+                study_review_poll=args.study_review_poll) as worker:
+            worker._loaded_model_receipt()
             serve(sys.stdin.buffer,sink,worker,trace_frames=args.trace_frames)
 
 

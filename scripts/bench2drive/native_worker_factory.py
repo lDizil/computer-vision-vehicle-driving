@@ -33,7 +33,8 @@ _MANDATORY = frozenset((
     "schema", "repository", "model_base", "sparse4d_runtime", "python", "python_read_roots", "runtime",
     "repository_sources", "repository_head", "adapter_sources", "model_assets", "sparse4d_assets",
 ))
-_OPTIONS = frozenset(("refine_braking", "reuse_adjacent_features", "replacement_boxes", "fast_pace_target_mps"))
+_OPTIONS = frozenset(("refine_braking", "reuse_adjacent_features", "replacement_boxes", "fast_pace_target_mps",
+                      "linux_candidate", "mac_fast_component_mps"))
 _attestation = None
 
 
@@ -67,7 +68,7 @@ def read_manifest(path, expected_sha=None):
             or not all(type(value) is str and value and fullmatch(r"[A-Za-z0-9_.-]+", name)
                        for name, value in runtime["packages"].items())):
         raise ValueError("Expected an explicit package and interpreter profile")
-    if not all(type(manifest.get(name, False)) is bool for name in ("refine_braking", "reuse_adjacent_features")):
+    if not all(type(manifest.get(name, False)) is bool for name in ("refine_braking", "reuse_adjacent_features", "linux_candidate", "mac_fast_component_mps")):
         raise ValueError("Native experimental switches must be booleans")
     if type(manifest["repository_head"]) is not str:
         raise ValueError("Expected a source revision note")
@@ -160,8 +161,13 @@ def create_backend():
     from hybrid_drive.adapters.sparse4d_boxes import CanonicalSparse4DObserver
     from hybrid_drive.experiments.curved_fast import CurvedFast
     from hybrid_drive.experiments.object_time_hybrid import ObjectTimeHybrid
+    from hybrid_drive.neural.surround_features import SharedSurroundEncoder
 
     sources = manifest["adapter_sources"]
+    linux = manifest.get("linux_candidate", False)
+    mac_mps = manifest.get('mac_fast_component_mps',False)
+    if linux != (runtime['system']=='Linux') or (mac_mps and runtime['system']!='Darwin'):
+        raise RuntimeError('The factory must use the explicitly selected isolated host profile')
     observer = _load_source("metric_observer", sources["metric_observer"])
     trace = sources["trace_runtime"]
     preprocess = sources["metric_preprocessing"]
@@ -181,6 +187,13 @@ def create_backend():
     cycle = _load_source("native_cycle", sources["native_cycle"])
     cycle.BASE = Path(manifest["model_base"])
     cycle.CACHE = cycle.BASE / "cache"
+    if linux:
+        from hybrid_drive.neural.native_scene_backbones import load_native_scene_bridge
+
+        # Archive has a native-cycle adapter importing the old Darwin entry.
+        # Rebind only that verified module's loader, not its imported model
+        # graph, artifact checks, model weights, or process-wide symbols.
+        cycle.load_native_scene_bridge = lambda path: load_native_scene_bridge(path, linux_candidate=True)
     stack, bridge_sha, profile = cycle.load_native_cycle()
     stack.fast.refine_braking = manifest.get("refine_braking", False)
     torch.set_num_threads(4)
@@ -199,17 +212,31 @@ def create_backend():
     if pace is not None:
         from hybrid_drive.experiments.pace_target_fast import PaceTargetFast
         planner = PaceTargetFast(planner,pace)
-    backend = ObjectTimeHybrid(stack.encoder, planner, stack.risk, stack.language,
+    encoder = stack.encoder
+    if mac_mps:
+        if not torch.backends.mps.is_available():
+            raise RuntimeError('Requested experimental DINO MPS device is not available in the isolated worker')
+        patch = getattr(stack.encoder,'_patch_encoder')
+        patch.to('mps')
+
+        def encode_mps(cpu_pixels):
+            return patch(cpu_pixels.to('mps')).cpu()
+
+        encoder = SharedSurroundEncoder(encode_mps,encoder_id=stack.encoder._encoder_id+'-mps-diagnostic',
+                                         resize_wh=stack.encoder._resize_wh)
+    backend = ObjectTimeHybrid(encoder, planner, stack.risk, stack.language,
                                CanonicalSparse4DObserver(stack.observer, build_frame_batch=lambda capture:
                                    observer._camera_batch(capture, stack.observer._prep)),
                                reuse_adjacent_features=manifest.get("reuse_adjacent_features", False))
     runtime["threads"] = {"torch_intraop": torch.get_num_threads(), "torch_interop": torch.get_num_interop_threads(),
                           "opencv_requested": 1, "opencv_reported": cv2.getNumThreads()}
-    _attestation = _describe_backend(backend, fast, manifest, runtime, bridge_sha, profile)
+    _attestation = _describe_backend(backend, fast, manifest, runtime, bridge_sha, profile,
+                                     vision_model=stack.encoder._patch_encoder.backbone)
     _attestation["launch_manifest_sha256"] = digest
     _attestation["active_box_profile"]=box_profile or "pinned-original"
     _attestation["reuse_adjacent_features"]=manifest.get("reuse_adjacent_features", False)
     _attestation["fast_pace_target_mps"]=pace
+    _attestation['mac_fast_component_mps']=mac_mps
     print("MV_ADJACENT_FEATURES " + json.dumps(_attestation["reuse_adjacent_features"]), file=sys.stderr,flush=True)
     print("MV_BOX_PROFILE "+json.dumps(_attestation["active_box_profile"],sort_keys=True),file=sys.stderr,flush=True)
     print("MV_FAST_PACE_TARGET "+json.dumps(pace),file=sys.stderr,flush=True)
@@ -262,7 +289,7 @@ def _load_source(name, entry):
     return module
 
 
-def _describe_backend(backend, base_fast, manifest, runtime, bridge_sha, profile):
+def _describe_backend(backend,base_fast,manifest,runtime,bridge_sha,profile,*,vision_model):
     from hybrid_drive.experiments.frozen_transfer_protocol import FIT_SHA256
     from hybrid_drive.experiments.object_time_hybrid import TIMED_MODEL_VERSION
     from hybrid_drive.fast.scene_fast_runtime import OBJECT_FIT_SHA, OBJECT_WEIGHTS_SHA, ROAD_FIT_SHA, ROAD_WEIGHTS_SHA
@@ -285,16 +312,17 @@ def _describe_backend(backend, base_fast, manifest, runtime, bridge_sha, profile
     if actual_sparse != manifest["sparse4d_assets"] or actual_model != manifest["model_assets"]:
         raise ValueError("The actual verified MV-66 artifacts do not match the manifest")
     models = {
-        "dino": backend.encoder._patch_encoder.backbone,
+        "dino": vision_model,
         "geometry_boxes": base_fast.box_head,
         "geometry_road": base_fast.road_head,
         "bridge": backend.risk,
         "pythia": backend.language.backbone,
         "independent_detector": sparse.base.detector,
     }
-    for model in models.values():
-        if model.training or any(p.requires_grad or p.device.type != "cpu" for p in model.parameters()):
-            raise RuntimeError("Expected frozen CPU models in evaluation mode")
+    devices = {k:'mps' if k=='dino' and manifest.get('mac_fast_component_mps') else 'cpu' for k in models}
+    for key,model in models.items():
+        if model.training or any(p.requires_grad or p.device.type!=devices[key] for p in model.parameters()):
+            raise RuntimeError('Expected frozen models on their explicitly pinned devices')
     return {
         "schema": "mv-native-object-time-preflight-v1",
         "status": "worker_factory_loaded",
@@ -308,7 +336,9 @@ def _describe_backend(backend, base_fast, manifest, runtime, bridge_sha, profile
             "observer": type(backend.observer).__qualname__,
             "base_observer": type(backend.observer.legacy_capture).__qualname__,
         },
-        "runtime": runtime | {"macos_release": platform.mac_ver()[0]},
+        "runtime": runtime | {"os_release": platform.release(),
+                              "model_devices": devices, "model_device": "mixed" if manifest.get('mac_fast_component_mps') else "cpu",
+                              "linux_candidate": manifest.get("linux_candidate", False)},
         "models": {name: {"class": type(model).__qualname__, "parameters": sum(p.numel() for p in model.parameters())}
                    for name, model in models.items()},
         "source_sha256": {name: entry["sha256"] for name, entry in manifest["adapter_sources"].items()},

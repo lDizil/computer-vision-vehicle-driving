@@ -1,0 +1,18 @@
+{
+  "project_root": "/absolute/computer-vision-vehicle-driving",
+  "worker_launch": {
+    "launcher": "/absolute/computer-vision-vehicle-driving/scripts/bench2drive/native_worker_launcher.py",
+    "manifest": "/absolute/model-profile.json"
+  },
+  "rear_axle_in_actor_ue_m": null,
+  "planar_verified": false,
+  "pinhole_verified": false,
+  "steering_calibration": null,
+  "startup_budget_s": 60,
+  "frame_budget_s": 6,
+  "slow_budget_s": 4,
+  "same_frame_wait_s": 3.8,
+  "synchronous_wait_verified": false,
+  "observation_stride_ticks": 1,
+  "study_mode": "A"
+}

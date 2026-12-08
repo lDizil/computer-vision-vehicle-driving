@@ -1,8 +1,4 @@
-"""Explicit native-Mac loader for the frozen MV scene-bridge backbones.
-
-Reuses the checked assets, model classes and adapter contracts. This is a new
-runtime profile, not evidence of bit parity with the pinned Linux experiment.
-"""
+"""Explicit offline CPU profiles for the frozen MV scene-bridge backbones."""
 from importlib.metadata import version
 import platform
 
@@ -21,9 +17,9 @@ _NATIVE_PACKAGES = {
 _SCENE_PROMPT_IDS = (688, 253, 16589, 6200, 13, 310, 253, 4236, 7431, 13230, 32, 35378)
 
 
-def load_native_scene_bridge(asset_root):
+def load_native_scene_bridge(asset_root, *, linux_candidate=False):
     """Load locally verified scene-bridge assets on CPU; never use a downloader."""
-    runtime = _native_runtime()
+    runtime = _native_runtime(linux_candidate=linux_candidate)
     vision_path, language_path, provenance = verify_alignment_models(asset_root)
 
     from transformers import GPTNeoXConfig, GPTNeoXForCausalLM, GPTNeoXTokenizerFast
@@ -53,19 +49,23 @@ def load_native_scene_bridge(asset_root):
     return vision, language, provenance
 
 
-def _native_runtime():
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise RuntimeError("This compatibility profile is native arm64 macOS only")
+def _native_runtime(*, linux_candidate=False):
+    host = platform.system(), platform.machine()
+    linux = host[0] == 'Linux' and host[1] in ('x86_64','amd64')
+    if type(linux_candidate) is not bool or not (linux if linux_candidate else host==('Darwin','arm64')):
+        raise RuntimeError('The selected offline backbone profile does not match the host')
     packages = {}
     for package, expected in _NATIVE_PACKAGES.items():
+        if linux and package == 'torch':
+            expected += '+cpu'
         actual = version(package)
         if actual != expected:
             raise RuntimeError(f"Native scene bridge requires {package}=={expected}, found {actual}")
         packages[package] = actual
     return {
         **packages,
-        "profile": "scene-bridge-native-macos-arm64-v1",
+        "profile": "scene-bridge-linux-amd64-cpu-candidate-v1" if linux else "scene-bridge-native-macos-arm64-v1",
         "device": "cpu", "dtype": "float32", "attention": "eager",
-        "python": platform.python_version(), "os_release": platform.mac_ver()[0],
+        "python": platform.python_version(), "os_release": platform.release() if linux else platform.mac_ver()[0],
         "legacy_linux_bit_parity": False,
     }

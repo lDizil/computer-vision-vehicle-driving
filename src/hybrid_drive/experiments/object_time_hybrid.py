@@ -9,8 +9,8 @@ import torch
 from hybrid_drive.contracts._validation import finite_real
 from hybrid_drive.contracts.motion import EgoMotion
 from hybrid_drive.contracts.planning import CandidateSet
-from hybrid_drive.contracts.sensors import CameraSnapshot
-from hybrid_drive.contracts.slow import SlowRequest
+from hybrid_drive.contracts.sensors import CameraSnapshot, ViewDirection
+from hybrid_drive.contracts.slow import RiskStatus, SlowRequest, SlowResult
 from hybrid_drive.experiments.anchor_visibility import unresolved_anchor_boxes
 from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS, _decision, CandidateEvidence, replay_plan
 from hybrid_drive.experiments.live_hybrid import OutOfPlanningEnvelope, _same_capture
@@ -29,6 +29,7 @@ from hybrid_drive.safety.timed_veto import TimedVetoAudit, ground_timed_alternat
 
 
 TIMED_MODEL_VERSION = 'two-visual-contexts-timed-v3'
+SLOW_INPUT_ARMS = ('full', 'no_direct_side_rgb', 'no_fast_boxes', 'no_independent')
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,33 @@ class _ScoredObservation:
         return ground_timed_alternatives(request,eligible,offered,self.shared,self.independent,self.visible,self.road_edges,
                                          agreement=self.agreement,unlocalized_shared=self.unlocalized_shared,
                                          unlocalized_independent=self.unlocalized_independent)
+
+
+@dataclass(frozen=True)
+class ObjectTimeAdvice:
+    """The same ranking can be consumed with or without geometric authorization."""
+
+    request: SlowRequest
+    eligible: tuple[str, ...]
+    proposed: str | None
+    observation: _ScoredObservation
+
+    def unguarded(self) -> SlowResult:
+        lead = self.eligible[0] if self.eligible else None
+        plan = self.request.plan
+        return SlowResult(
+            self.request.request_id, plan.snapshot_id, plan.plan_id, plan.candidates_hash, self.request.model_version,
+            RiskStatus.VETO if self.proposed is not None else RiskStatus.NO_VETO,
+            (lead,) if self.proposed is not None else (), preferred_candidate_id=self.proposed,
+        )
+
+    def grounded(self) -> TimedVetoAudit:
+        # Only the actually proposed alternative may pass. Looking farther down
+        # the ranking in D would compare different Slow proposals in C and D.
+        offered = self.eligible
+        if self.proposed is not None:
+            offered = (self.proposed, *(name for name in offered if name != self.proposed))
+        return self.observation.ground(self.request, self.eligible, offered)
 
 
 class ObjectTimeHybrid:
@@ -158,6 +186,31 @@ class ObjectTimeHybrid:
         observation=self._inspect_observation(prepared,independent_pair,request)
         return self._timed_audit(prepared,request,observation)
 
+    def advise(self, prepared: PreparedObjectTime, independent_pair, request: SlowRequest) -> ObjectTimeAdvice:
+        observation = self._inspect_observation(prepared, independent_pair, request)
+        eligible = tuple(c.candidate_id for c in prepared.plan.candidates
+                         if check_kinematics(c.trajectory, prepared.motion, _LIMITS).within_limits)
+        # Preserve the existing dual-context unguarded ranking. Safety Veto may
+        # decline this nomination but cannot substitute a different nomination.
+        ordered, _ = _rank_contexts(eligible, observation.shared_evidence, observation.independent_margins)
+        proposal = ordered[0] if ordered and ordered[0] != eligible[0] else None
+        return ObjectTimeAdvice(request, eligible, proposal, observation)
+
+    @torch.no_grad()
+    def ablate_slow_inputs(self, ready, independent_pair):
+        """Shadow readouts only. All arms use the same prepared Fast bank and weights."""
+        results = {}
+        for arm in SLOW_INPUT_ARMS:
+            evidence = self._observe_prepared(ready, independent_pair, input_arm=arm)
+            eligible = tuple(c.candidate_id for c in ready.plan.candidates
+                             if check_kinematics(c.trajectory, ready.motion, _LIMITS).within_limits)
+            order, _ = _rank_contexts(eligible, evidence.shared_evidence, evidence.independent_margins)
+            results[arm] = {'selected_id': order[0] if order else None, 'order': order,
+                            'shared_margins': evidence.sources['shared_margins'],
+                            'independent_margins': evidence.independent_margins,
+                            'independent_status': evidence.sources['independent_status']}
+        return results
+
     def inspect_resume(self,ready,independent_pair,request,nomination):
         """One independently processed current pair, shared with the normal Veto."""
         before,now=independent_pair()
@@ -192,23 +245,29 @@ class ObjectTimeHybrid:
         return e.ground(request,eligible,offered)
 
     @torch.no_grad()
-    def _observe_prepared(self,ready,independent_pair,*,prelabel_observer=None):
+    def _observe_prepared(self,ready,independent_pair,*,prelabel_observer=None,input_arm='full'):
+        if input_arm not in SLOW_INPUT_ARMS:
+            raise ValueError('Unknown Slow input diagnostic')
         features,output,plan,current = ready.features,ready.forecast,ready.plan,ready.current
         if features.feature_maps._version!=ready.feature_version:
             raise ValueError('Prepared Fast features were changed before Slow could inspect them')
         before, now = independent_pair()
         _same_capture(ready.previous,before)
         _same_capture(current,now)
-        actors, observer = self.observer.observe(before,now)
+        actors, observer = ((), {'status': 'independent_ablation'}) if input_arm == 'no_independent' else self.observer.observe(before,now)
+        score_scene = replace(output.scene, boxes=()) if input_arm == 'no_fast_boxes' else output.scene
+        cameras = (ViewDirection.FRONT, ViewDirection.REAR) if input_arm == 'no_direct_side_rgb' else None
+        def regions(scene):
+            return self._actor_regions(features,scene,current) if cameras is None else self._actor_regions(features,scene,current,cameras)
 
-        shared_rois = self._actor_regions(features,output.scene,current)
+        shared_rois = regions(score_scene)
         independent = measure_timed_contacts(plan,actors)
         hypothesis,alternate,peer_rois,peer_scene_sha,selected = None,None,{},None,()
         if independent.actor_ids:
             selected = independent.actors_for_token_budget(_MAX_ACTORS)
             lookup = {actor.object_id:actor for actor in actors}
-            hypothesis = replace(output.scene,boxes=tuple(lookup[key] for key in selected))
-            peer_rois = self._actor_regions(features,hypothesis,current)
+            hypothesis = replace(score_scene,boxes=tuple(lookup[key] for key in selected))
+            peer_rois = regions(hypothesis)
         flag=None
         if prelabel_observer is not None:
             # Only observations and kinematics, before either Slow ranking.
@@ -217,9 +276,12 @@ class ObjectTimeHybrid:
                                    actors=tuple(actors),observer_audit=deepcopy(observer),peer_rois=dict(peer_rois),
                                    contacts=independent)
         order=tuple(c.candidate_id for c in plan.candidates)
-        original=self._scores(features,output.scene,order)
+        def score(scene):
+            return self._scores(features, scene, order) if cameras is None else self._scores(features, scene, order, cameras=cameras)
+
+        original=score(score_scene)
         if peer_rois:
-            alternate=self._scores(features,hypothesis,order)
+            alternate=score(hypothesis)
             peer_scene_sha=hypothesis.content_sha256
         if features.feature_maps._version!=ready.feature_version:
             raise ValueError('Slow modified the prepared Fast features in place')
@@ -245,12 +307,12 @@ class ObjectTimeHybrid:
         return _ScoredObservation(evidence,alternate,shared,independent,visible,roads,agreement,
                                   frozenset(unsure_shared),frozenset(unsure_peer),sources,tuple(actors),observer.get('rejections'))
 
-    def _scores(self, features, scene, paths):
-        logits, = self.risk([RiskRequest(features,scene,paths)],self.language)
+    def _scores(self, features, scene, paths, *, cameras=None):
+        logits, = self.risk([RiskRequest(features,scene,paths,camera_directions=cameras)],self.language)
         return dict(zip(paths,logits.detach().cpu().tolist(),strict=True))
 
-    def _actor_regions(self, features, scene, current):
-        tokens = self.risk.bridge(features,scene)
+    def _actor_regions(self, features, scene, current, cameras=None):
+        tokens = self.risk.bridge(features,scene) if cameras is None else self.risk.bridge(features,scene,camera_directions=cameras)
         if tokens.scene_sha256!=scene.content_sha256 or tokens.snapshot_sha256!=current.content_sha256:
             raise ValueError('Actor tokens lost their captured scene binding')
         return {r.actor_id:(r.camera_name,r.roi_xyxy) for r in tokens.records if r.kind=='actor' and r.valid}

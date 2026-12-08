@@ -31,10 +31,12 @@ _PREFIX = Struct("!4sI")
 _MAX_HEADER = 2048
 _OBS_MAGIC = b"MVF1"
 _REPLY_MAGIC = b"MVC1"
+_POLL_MAGIC = b"MVP1"
+_POLL_KEYS = frozenset(("session","frame","us","source_sha256"))
 _OBS_KEYS = {"session", "frame", "us", "pose_xyz_rpy_ue", "motion_ue", "shape", "camera_names", "sha256"}
 _REPLY_KEYS = {"session", "frame", "us", "source_sha256", "status", "control", "sha256"}
 _STATUS = frozenset(("candidate", "no_decision", "stale_frame", "stale_plan", "deadline_expired",
-                     "invalid_timing", "inadmissible", "controller_scope"))
+                     "invalid_timing", "inadmissible", "controller_scope", "review_pending", "review_rejected"))
 _STOP = (0., 0., 1.)
 
 
@@ -117,9 +119,28 @@ class NavFix:
 
 
 @dataclass(frozen=True)
+class RouteIntent:
+    """GPS global-plan preview in rear-axle FLU coordinates, no simulator truth."""
+
+    forward_m: float
+    left_m: float
+    remaining_m: float
+    approach_speed_mps: float = 6.
+
+    def __post_init__(self):
+        if (not _real(self.forward_m, 40.) or not _real(self.left_m, 40.)
+                or not _real(self.remaining_m, 25_000.) or self.remaining_m < 0.
+                or not _real(self.approach_speed_mps, 6.) or self.approach_speed_mps < 0.):
+            raise ValueError('Invalid route intent in the current local frame')
+        for field_name in ('forward_m','left_m','remaining_m','approach_speed_mps'):
+            object.__setattr__(self,field_name,float(getattr(self,field_name)))
+
+
+@dataclass(frozen=True)
 class RawObservation:
     navigation: NavFix
     bgra: Tuple[bytes, ...] = field(repr=False)
+    route_intent: Optional[RouteIntent] = None
     sha256: str = field(init=False)
 
     def __post_init__(self):
@@ -127,6 +148,8 @@ class RawObservation:
             raise ValueError("Expected a trusted NavFix and six immutable camera buffers")
         if any(type(raw) is not bytes or len(raw) != CAMERA_BYTES for raw in self.bgra):
             raise ValueError("Every BGRA buffer must have the pinned dimensions")
+        if self.route_intent is not None and not isinstance(self.route_intent, RouteIntent):
+            raise ValueError("Route intent must be a validated same-frame navigation preview")
         h = sha256(_canonical(_observation_header(self)))
         for raw in self.bgra:
             h.update(raw)
@@ -135,6 +158,16 @@ class RawObservation:
     @property
     def stamp(self):
         return self.navigation.stamp
+
+
+@dataclass(frozen=True)
+class ReviewPoll:
+    stamp: FrameStamp
+    source_sha256: str
+
+    def __post_init__(self):
+        if not isinstance(self.stamp,FrameStamp) or not _digest(self.source_sha256):
+            raise ValueError('A review poll must bind the exact current wire observation')
 
 
 @dataclass(frozen=True)
@@ -193,7 +226,7 @@ def lease_reply(primary, fallback, *, expires_s, allow_steering=False):
                         lease=lease,allow_steering=allow_steering)
 
 
-def pack_sensors(camera_data, *, session, frame, game_time_s, navigation):
+def pack_sensors(camera_data, *, session, frame, game_time_s, navigation, route_intent=None):
     """Convert only the six ordinary RGB tuples returned by the official wrapper."""
     if not _real(game_time_s, _MAX_EPISODE_US / 10**6) or game_time_s < 0:
         raise ValueError("Invalid upstream GameTime seconds")
@@ -201,7 +234,7 @@ def pack_sensors(camera_data, *, session, frame, game_time_s, navigation):
     if not isinstance(navigation, NavFix) or navigation.stamp != stamp:
         raise ValueError("Navigation and camera bundle must bind the same GameTime frame")
     views = _camera_views(camera_data, frame=frame)
-    return RawObservation(navigation, tuple(view.tobytes() for view in views))
+    return RawObservation(navigation, tuple(view.tobytes() for view in views), route_intent)
 
 
 def validate_camera_frame(camera_data, *, frame):
@@ -240,15 +273,39 @@ def write_observation(stream, packet):
 
 
 def read_observation(stream):
-    header = _read_header(stream, _OBS_MAGIC, _OBS_KEYS)
-    if header is None:
+    header = _read_header(stream,_OBS_MAGIC,_OBS_KEYS,optional_keys={"route_intent"})
+    return None if header is None else _read_observation_body(stream,header)
+
+
+def write_review_poll(stream, poll):
+    if not isinstance(poll,ReviewPoll):
+        raise ValueError('Expected immutable review poll')
+    header = _stamp_dict(poll.stamp)
+    header['source_sha256'] = poll.source_sha256
+    _write_header(stream,_POLL_MAGIC,header)
+
+
+def read_study_request(stream):
+    specs = {_OBS_MAGIC:(_OBS_KEYS,{'route_intent'}),_POLL_MAGIC:(_POLL_KEYS,frozenset())}
+    result = _read_header_variant(stream,specs)
+    if result is None:
         return None
+    marker, header = result
+    if marker == _POLL_MAGIC:
+        return ReviewPoll(_stamp(header),header['source_sha256'])
+    return _read_observation_body(stream,header)
+
+
+def _read_observation_body(stream,header):
     shape = header["shape"]
     if (header["camera_names"] != list(CAMERA_NAMES) or shape != [len(CAMERA_NAMES), *CAMERA_SHAPE]
             or any(type(dim) is not int for dim in shape) or not _digest(header["sha256"])):
         raise ValueError("Unexpected source roster, format or digest")
     nav = NavFix(_stamp(header), header["pose_xyz_rpy_ue"], header["motion_ue"])
-    obs = RawObservation(nav, tuple(_read_exact(stream, CAMERA_BYTES) for _ in CAMERA_NAMES))
+    route = header.get("route_intent")
+    if "route_intent" in header:
+        route = RouteIntent(*_numbers(route, 4, 25_000.))
+    obs = RawObservation(nav, tuple(_read_exact(stream, CAMERA_BYTES) for _ in CAMERA_NAMES), route)
     if obs.sha256 != header["sha256"]:
         raise ValueError("Observation header or pixel body failed SHA-256 verification")
     return obs
@@ -340,6 +397,9 @@ def _observation_header(packet):
     value = _stamp_dict(packet.stamp)
     value.update(pose_xyz_rpy_ue=packet.navigation.pose_xyz_rpy_ue, motion_ue=packet.navigation.motion_ue,
                  camera_names=CAMERA_NAMES, shape=[len(CAMERA_NAMES), *CAMERA_SHAPE])
+    if packet.route_intent is not None:
+        intent = packet.route_intent
+        value["route_intent"] = (intent.forward_m,intent.left_m,intent.remaining_m,intent.approach_speed_mps)
     return value
 
 
@@ -356,12 +416,18 @@ def _write_header(stream, magic, header):
 
 
 def _read_header(stream, magic, keys, *, optional_keys=frozenset()):
-    head = _read_exact(stream, _PREFIX.size, optional=True)
+    result = _read_header_variant(stream,{magic:(keys,optional_keys)})
+    return None if result is None else result[1]
+
+
+def _read_header_variant(stream, variants):
+    head = _read_exact(stream,_PREFIX.size,optional=True)
     if head is None:
         return None
-    actual, size = _PREFIX.unpack(head)
-    if actual != magic or not 0 < size <= _MAX_HEADER:
-        raise ValueError("Unexpected frame type or bounded header length")
+    actual,size = _PREFIX.unpack(head)
+    if actual not in variants or not 0 < size <= _MAX_HEADER:
+        raise ValueError('Unexpected frame type or bounded header length')
+    keys,optional_keys = variants[actual]
     try:
         value = json.loads(_read_exact(stream, size).decode("ascii"), object_pairs_hook=_reject_duplicate,
                            parse_constant=_reject_constant)
@@ -369,7 +435,7 @@ def _read_header(stream, magic, keys, *, optional_keys=frozenset()):
         raise ValueError("Nested wire header exceeds the parser bound") from exc
     if type(value) is not dict or not keys<=set(value)<=keys|optional_keys:
         raise ValueError("Invalid frame header fields")
-    return value
+    return actual,value
 
 
 def _reject_duplicate(pairs):
