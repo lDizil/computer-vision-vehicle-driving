@@ -17,6 +17,7 @@ SENSOR_IDS = frozenset((GPS, IMU, SPEED))
 _EARTH_RADIUS_M = 6_378_137.
 _MAX_LOCAL_M = 2_500.
 _MAX_SPEED_MPS = 65.
+_STATIONARY_SPEED_NOISE_MPS = .005
 _MAX_ACCEL_MPS2 = 25.
 _MAX_YAW_RATE_RPS = 2.5
 _MAX_GAP_TICKS = 5
@@ -149,9 +150,10 @@ def _read_observation(gnss, imu, speed):
     if type(speed) is not dict or set(speed) != {'speed'}:
         raise ValueError('Expected the Bench2Drive signed forward speedometer')
     velocity = _number(speed['speed'], 'speedometer')
-    if not 0. <= velocity <= _MAX_SPEED_MPS:
+    if not -_STATIONARY_SPEED_NOISE_MPS <= velocity <= _MAX_SPEED_MPS:
         raise ValueError('Reverse and out-of-profile speed are unsupported')
-    return (lat, lon, alt), _signed_angle(compass - pi / 2), velocity
+    # The CARLA speedometer can report tiny negative velocities while stopped.
+    return (lat, lon, alt), _signed_angle(compass - pi / 2), max(0., velocity)
 
 
 def _relative_ue(origin, measured):

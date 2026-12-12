@@ -247,6 +247,17 @@ def _validate_dev10_receipt(path, routes):
     return assets
 
 
+def _evaluator_environment(carla, egg, b2d, declared_env):
+    if not set(declared_env) <= RENDER_ENV or any(not isinstance(value, str) for value in declared_env.values()):
+        raise ValueError("unexpected evaluator environment option")
+    runner = b2d / "scenario_runner"
+    return {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(Path.home()), **declared_env,
+            "CARLA_ROOT": str(carla), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1",
+            "SCENARIO_RUNNER_ROOT": str(runner),
+            "PYTHONPATH": os.pathsep.join(map(str, (carla / "PythonAPI/carla", egg, b2d / "leaderboard",
+                                                   runner, AGENT.parent)))}
+
+
 def runtime_manifest(spec, profile):
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "amd64"):
         raise ValueError("official execution requires a Linux amd64 GPU host")
@@ -267,13 +278,7 @@ def runtime_manifest(spec, profile):
         if sha256(b2d / DATASET / name) != digest:
             raise ValueError(f"official XML drift: {name}")
 
-    declared_env = spec.get("evaluator_env", {})
-    if not set(declared_env) <= RENDER_ENV or any(not isinstance(value, str) for value in declared_env.values()):
-        raise ValueError("unexpected evaluator environment option")
-    env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(Path.home()), **declared_env,
-           "CARLA_ROOT": str(carla), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
-    env["PYTHONPATH"] = os.pathsep.join(map(str, (carla / "PythonAPI/carla", egg, b2d / "leaderboard",
-                                                b2d / "scenario_runner", AGENT.parent)))
+    env = _evaluator_environment(carla, egg, b2d, spec.get("evaluator_env", {}))
     probe = ("import json,sys,carla,numpy,py_trees; "
              "from leaderboard.leaderboard_evaluator import LeaderboardEvaluator; "
              "print(json.dumps([sys.version, carla.__file__]))")

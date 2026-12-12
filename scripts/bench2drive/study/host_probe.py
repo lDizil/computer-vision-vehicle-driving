@@ -29,7 +29,9 @@ def vulkan_devices(summary):
         software = (device.get("deviceType") == "PHYSICAL_DEVICE_TYPE_CPU" or
                     bool(_SOFTWARE.search(" ".join(device.values()))))
         kind = device.get("deviceType")
-        version_match = re.fullmatch(r"(\d+)\.(\d+)\.\d+", device.get("apiVersion", ""))
+        version = device.get("apiVersion", "")
+        legacy = re.fullmatch(r"\d+ \((\d+\.\d+\.\d+)\)", version)
+        version_match = re.fullmatch(r"(\d+)\.(\d+)\.\d+", legacy[1] if legacy else version)
         if software:
             device["classification"] = "software"
         elif kind in _HARDWARE_TYPES and version_match and tuple(map(int, version_match.groups())) >= (1, 1):
