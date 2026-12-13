@@ -29,6 +29,14 @@ class HostProbeTest(unittest.TestCase):
         self.assertEqual([device["classification"] for device in result["vulkan_devices"]],
                          ["hardware_candidate", "software"])
 
+    def test_legacy_vulkaninfo_output_does_not_hide_discrete_hardware(self):
+        legacy = SUMMARY.replace("apiVersion = 1.3.289", "apiVersion = 4206834 (1.3.242)")
+        self.assertEqual(inspect_host("Linux", "x86_64", 64, [], legacy)["status"], "candidate_only")
+        for invalid in ("4206834 (1.0.50)", "1.3.242)", "4206834 (1.3.242"):
+            with self.subTest(version=invalid):
+                output = legacy.replace("4206834 (1.3.242)", invalid)
+                self.assertEqual(inspect_host("Linux", "x86_64", 64, [], output)["status"], "blocked")
+
     def test_arm_vm_or_mac_host_never_pass_even_with_vulkan_report(self):
         for system, machine in (("Darwin", "arm64"), ("Linux", "aarch64")):
             with self.subTest(system=system):

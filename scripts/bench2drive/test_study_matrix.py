@@ -313,6 +313,19 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(matrix._absolute(link, "executable"), link)
 
 
+class EvaluatorEnvironmentTest(unittest.TestCase):
+    def test_scenario_discovery_uses_the_pinned_root_not_the_ambient_environment(self):
+        b2d = Path("/locked/bench2drive")
+        carla = Path("/locked/carla")
+        egg = carla / "client.egg"
+        with patch.dict(os.environ, {"SCENARIO_RUNNER_ROOT": "/other/scenarios"}):
+            env = matrix._evaluator_environment(carla, egg, b2d, {})
+        self.assertEqual(Path(env["SCENARIO_RUNNER_ROOT"]), b2d / "scenario_runner")
+        self.assertIn(env["SCENARIO_RUNNER_ROOT"], env["PYTHONPATH"].split(os.pathsep))
+        with self.assertRaisesRegex(ValueError, "unexpected evaluator environment option"):
+            matrix._evaluator_environment(carla, egg, b2d, {"SCENARIO_RUNNER_ROOT": "/other/scenarios"})
+
+
 class InventoryTest(unittest.TestCase):
     def test_exact_frozen_dev10_overlap_and_independent_totals(self):
         data = matrix._json(Path(matrix.__file__).with_name("route_inventory.json"))

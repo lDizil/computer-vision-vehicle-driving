@@ -2,7 +2,7 @@
 
 Текущий протокол A/B/C/D, запуск и сверка результатов — в [исследовании Bench2Drive](bench2drive-study.md). Ниже — проверка исходного сенсорного шва.
 
-Шов под [Bench2Drive 0.0.4](https://github.com/Thinklab-SJTU/Bench2Drive/tree/0.0.4) и CARLA 0.9.15. Мы проверили формат входа и транспорт локально. Официальный симулятор пока не запускали.
+Шов под [Bench2Drive 0.0.4](https://github.com/Thinklab-SJTU/Bench2Drive/tree/0.0.4) и CARLA 0.9.15. Мы проверили формат входа и транспорт локально. Проверили запуск официального оценщика и передачу команд в CARLA диагностическим агентом. Этот проезд не входит в матрицу A/B/C/D.
 
 - `scripts/bench2drive/carla_wire.py` принимает шесть RGB-камер upstream в формате BGRA 1600×900, точный номер кадра и `NavFix` из той же сессии/времени. Аннотированных акторов и карты нет в пакете. [Upstream callback](https://raw.githubusercontent.com/Thinklab-SJTU/Bench2Drive/0.0.4/leaderboard/leaderboard/envs/sensor_interface.py#L144-L149) не передаёт раздельные отметки экспозиции: привязываем наблюдения к номеру кадра, не заявляем нулевой skew.
 - `carla_adapter.py` переводит оси Unreal в систему задней оси и оптическую систему, пересчитывает intrinsics при уменьшении изображений. `SensorHistory` выбирает `n−10` на [официальной сетке 20 Гц](https://raw.githubusercontent.com/Thinklab-SJTU/Bench2Drive/0.0.4/leaderboard/leaderboard/leaderboard_evaluator.py#L79-L82), не смешивает эпизоды. `pinhole_verified=True` означает, что вызывающая сторона реально проверила или исправила [искажение рендера](https://raw.githubusercontent.com/carla-simulator/carla/0.9.15/Unreal/CarlaUE4/Plugins/Carla/Source/Carla/Sensor/SceneCaptureCamera.cpp#L21-L25), а не что оно автоматически измерено.
@@ -66,7 +66,7 @@ PYTHONPATH=src:scripts/bench2drive python -m pytest -q -p no:cacheprovider scrip
 
 ## Подключение evaluator
 
-`scripts/bench2drive/mv_bench2drive_agent.py` реализует контракт [AutonomousAgent 0.0.4](https://raw.githubusercontent.com/Thinklab-SJTU/Bench2Drive/0.0.4/leaderboard/leaderboard/autoagents/autonomous_agent.py): шесть RGB и три навигационных датчика из **одного** `GameTime`-кадра → `FrameSupervisor` → `VehicleControl`. Состояние мира, акторы и карта не читаются. Нечёткий номер кадра, чужой ответ и тайм-аут не превращаются в команду. Навигация к глобальным waypoint не реализована: адаптер предназначен для smoke первого короткого маршрута, не для целого Dev10. Межкадровую связь, позу и вызов `tick` обеспечивает реальный evaluator, а не стендовый worker.
+`scripts/bench2drive/mv_bench2drive_agent.py` реализует контракт [AutonomousAgent 0.0.4](https://raw.githubusercontent.com/Thinklab-SJTU/Bench2Drive/0.0.4/leaderboard/leaderboard/autoagents/autonomous_agent.py): шесть RGB и три навигационных датчика из **одного** `GameTime`-кадра → `FrameSupervisor` → `VehicleControl`. Состояние мира, акторы и карта не читаются. Нечёткий номер кадра, чужой ответ и тайм-аут не превращаются в команду. Адаптер передаёт модельному планировщику цель из штатного GPS-плана. Повороты и завершение полного Dev10 на официальном стенде требуют отдельной проверки. Межкадровую связь, позу и вызов `tick` обеспечивает реальный evaluator, а не стендовый worker.
 
 Первый валидный кадр прогревает навигацию; первые десять wire-пакетов собирают 0,5 с истории. Сетка 20 Гц учитывает накопленное округление 50 мс, опубликованных [CARLA через float32](https://raw.githubusercontent.com/carla-simulator/carla/0.9.15/Unreal/CarlaUE4/Plugins/Carla/Source/Carla/Sensor/WorldObserver.cpp#L254-L285), не меняя исходные отметки времени. Это рассчитанная погрешность, не разрешение пропускать тики.
 
@@ -87,8 +87,8 @@ PYTHONPATH=src:scripts/bench2drive python -m pytest -q -p no:cacheprovider scrip
 
 ```sh
 cd "$B2D_ROOT"
-export CARLA_ROOT
-export PYTHONPATH="$CARLA_ROOT/PythonAPI/carla:$CARLA_EGG:$B2D_ROOT/leaderboard:$B2D_ROOT/scenario_runner:$MV_PROJECT_ROOT/scripts/bench2drive"
+export CARLA_ROOT SCENARIO_RUNNER_ROOT="$B2D_ROOT/scenario_runner"
+export PYTHONPATH="$CARLA_ROOT/PythonAPI/carla:$CARLA_EGG:$B2D_ROOT/leaderboard:$SCENARIO_RUNNER_ROOT:$MV_PROJECT_ROOT/scripts/bench2drive"
 "$EVALUATOR_PY37" leaderboard/leaderboard/leaderboard_evaluator.py \
   --routes leaderboard/data/drivetransformer_bench2drive_dev10.xml \
   --routes-subset 3255 --track SENSORS --repetitions 1 \
@@ -108,7 +108,7 @@ python3.7 scripts/bench2drive/preflight_carla_0915.py \
 
 Проверяем точный XML версии `0.0.4` (Town13, `ParkingCrossingPedestrian`, 60 точек, 118,025 м по XY, подъём 1,6 м), архитектуру бинарника, платформу и версию Python. Можно добавить `--rpc-port` к своему уже запущенному серверу на loopback: сверяются версии клиента и сервера 0.9.15, доступность Town13 и запрет `no_rendering_mode`; карта и мир не меняются. Отсутствие проблем в метаданных ничего не говорит о полноте RGB, калибровке или достаточности производительности.
 
-На проверенном Mac `Darwin/arm64` этот префлайт подтвердил маршрут, но выявил отсутствие подходящего локального серверного профиля. Официальный [тег контейнера](https://hub.docker.com/layers/carlasim/carla/0.9.15/images/sha256-1af47c314443f4a2d0869ac399c5b5eabde138a5bc39dd31dcbb1540e22f5588) — `linux/amd64`; возможность рендерить его на Mac не подтверждена. [Off-screen и no-rendering различаются](https://carla.readthedocs.io/en/0.9.15/adv_rendering_options/#off-screen-vs-no-rendering): во втором режиме камера не даёт нужного изображения. Базовый пакет и карты не скачивали.
+На проверенном Mac `Darwin/arm64` этот префлайт подтвердил маршрут, но выявил отсутствие подходящего локального серверного профиля. Официальный [тег контейнера](https://hub.docker.com/layers/carlasim/carla/0.9.15/images/sha256-1af47c314443f4a2d0869ac399c5b5eabde138a5bc39dd31dcbb1540e22f5588) — `linux/amd64`; возможность рендерить его на Mac не подтверждена. [Off-screen и no-rendering различаются](https://carla.readthedocs.io/en/0.9.15/adv_rendering_options/#off-screen-vs-no-rendering): во втором режиме камера не даёт нужного изображения. На Linux аппаратный off-screen рендер и AdditionalMaps проверили отдельно от модели.
 
 Для первого фактического запуска нужны Linux `amd64` с проверенным Vulkan-рендером, карты и отдельная переносимая модельная среда. [Evaluator сам запускает CARLA](https://raw.githubusercontent.com/Thinklab-SJTU/Bench2Drive/0.0.4/leaderboard/leaderboard/leaderboard_evaluator.py#L179-L225); одного удалённого `--host` недостаточно. Для неизменённого evaluator оставляем Python 3.7: [его парсер вызывает `Element.getchildren()`](https://raw.githubusercontent.com/Thinklab-SJTU/Bench2Drive/0.0.4/leaderboard/leaderboard/utils/route_parser.py#L104-L124). Прежде чем запускать оба режима на маршруте, получить минимум 12 последовательных полных пакетов девяти датчиков и измерить оптику, заднюю ось, планарность и рулевую характеристику на фактическом автомобиле. Префлайт этот запуск не заменяет.
 

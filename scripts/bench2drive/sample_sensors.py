@@ -333,7 +333,8 @@ def main(argv=None):
         def capture_only(argv,**kwargs):
             if taps or kwargs.get('stderr_file') is not None or '--trace-frames' in argv:
                 raise RuntimeError('Expected one process and one diagnostic file')
-            tap=ExchangeTap(owner([*argv,'--trace-frames'],stderr_file=diag,**kwargs))
+            kwargs['stderr_file']=diag
+            tap=ExchangeTap(owner([*argv,'--trace-frames'],**kwargs))
             taps.append(tap)
             return tap
 

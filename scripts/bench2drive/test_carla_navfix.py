@@ -118,6 +118,16 @@ class PlanarNavTests(unittest.TestCase):
         fix = self.step(estimator, 6, position=geo(y=-1.5)).fix
         self.assertAlmostEqual(fix.pose_xyz_rpy_ue[1], -1.5, places=7)
 
+    def test_small_negative_stationary_readings_cannot_permanently_lose_navigation(self):
+        estimator = self.producer()
+        for i in range(10):
+            value = -.0034 if i % 2 else 0.
+            result = self.step(estimator, i, speed=value, heading=pi/2.)
+            self.assertEqual(result.reason, 'warming_up' if i == 0 else 'ready')
+            if i:
+                self.assertEqual(result.fix.motion_ue[:3], (0., 0., 0.))
+        self.assertEqual(self.step(estimator, 10, speed=-.006).reason, 'invalid_sensor')
+
     def test_outlier_does_not_replace_pose_and_long_gap_is_not_rebased(self):
         estimator = self.producer()
         self.step(estimator, 0, heading=pi/2.)
