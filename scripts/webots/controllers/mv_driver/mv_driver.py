@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 import json
-from math import asin, atan2, cos, degrees, hypot, isclose, isfinite, pi, sin, sqrt
+from math import asin, atan2, cos, degrees, isclose, isfinite, pi, sin, sqrt
 import os
 from pathlib import Path
 import sys

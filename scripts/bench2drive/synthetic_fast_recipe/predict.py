@@ -2,7 +2,7 @@
 
 import torch
 
-from common import (ORIGIN, ORIGIN_SHA, PROTOCOL, PROTOCOL_PATH, ROOT, configure_torch, local_guard, read_json,
+from common import (ORIGIN, ORIGIN_SHA, PROTOCOL_PATH, ROOT, configure_torch, local_guard, read_json,
                     read_tensors, sha_file, split_args, test_is_locked, write_json, write_tensors)
 from dataset import load_capture
 from hybrid_drive.fast.metric_forecast import MetricForecastHead
