@@ -233,16 +233,10 @@ def _linux_road_marks(spec):
             yield _lane_strip((13.,(y+1.8)/2,.009),0.,65.,.12,(.72,.74,.76))
 
 
-def _static_solid(tag, position, dimensions, color):
-    return (f'DEF {tag} Solid {{ translation {_vec(position)} name "{tag.lower()}" '
-            f'children [ {_shape(dimensions, color)} ] boundingObject Box {{ size {_vec(dimensions)} }} }}')
-
-
 def _actor_node(actor):
     tag = actor.actor_id.upper().replace('-', '_')
     size = _vec(actor.size_lwh_m)
     if actor.kind == 'pedestrian':
-        # A visible human-sized moving fixture, not an original Webots asset.
         body = ' '.join(_box(pos, dims, color) for pos, dims, color in (
             ((0.,0.,.20),(.29,.40,.65),(.20,.35,.85)),
             ((0.,0.,.63),(.25,.25,.27),(.84,.59,.40)),

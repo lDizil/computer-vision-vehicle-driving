@@ -1,4 +1,4 @@
-import json, os, platform, sys
+import json, os, platform
 from pathlib import Path
 import cv2, torch, torchvision, transformers
 from torch.nn.functional import grid_sample

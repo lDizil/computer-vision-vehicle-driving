@@ -8,7 +8,7 @@ frame bytes, identifiers from local paths, or model weights to the reports.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass
 import csv
 import hashlib

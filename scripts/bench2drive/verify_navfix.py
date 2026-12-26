@@ -3,7 +3,6 @@
 from io import BytesIO
 import json
 from math import atan2, cos, pi, sin
-from pathlib import Path
 import sys
 
 import numpy as np
@@ -18,7 +17,7 @@ def main():
     session = 'navfix.synthetic'
     producer = PlanarNavFixProducer(session=session, rear_axle_in_actor_ue_m=AXLE, planar_verified=True)
     history = SensorHistory(session=session, rear_axle_in_actor_ue_m=AXLE, pinhole_verified=True)
-    speed, rate = 5., .21  # Right-hand turn in UE; deliberately not a controller test.
+    speed, rate = 5., .21  # Right-hand turn in UE.
     emitted = []
     for i in range(12):
         dt = i * .05

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import atan, atan2, cos, hypot, pi, remainder, sin
+from math import atan, atan2, hypot, pi, remainder, sin
 
 from hybrid_drive.contracts._validation import finite_real
 
