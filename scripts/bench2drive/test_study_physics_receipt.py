@@ -139,7 +139,15 @@ class PhysicsReceiptTest(unittest.TestCase):
         self.assertEqual(black['consecutive_full_sensor_packets'], 8)
 
     def test_freeze_receipt_checks_mode_invocation_and_recording_pins(self):
-        calibration = put_json(self.root / 'calibration.json', {'fixture': 'not physical attestation'})
+        measured = {'rear_axle_in_actor_ue_m': [-1.4,0.,.3], 'steering_calibration': [2.8,.6,0.,9.],
+                    'steering_max_command': .4,
+                    'longitudinal_calibration': {'speed_mps': [0.,9.], 'coast_throttle': [0.,.45], 'launch_throttle': .5,
+                                                 'max_throttle': .65, 'max_brake': .18, 'speed_gain': .45,
+                                                 'deadband_mps': .05}}
+        checks = ('stock_optics_verified', 'independent_navigation_verified', 'steering_range_reviewed',
+                  'longitudinal_range_reviewed', 'launch_from_rest_verified', 'synchronous_same_frame_wait_verified')
+        calibration = put_json(self.root / 'calibration.json', {
+            'scope': 'official_guard_review', 'checks': dict.fromkeys(checks, True), **measured})
         sha = lambda part: hashlib.sha256(part.encode()).hexdigest()
         weights = {role: {'sha256': sha(role)} for role in (
             'fast_backbone', 'slow_model', 'fast_head', 'road_head', 'bridge', 'independent_detector')}
@@ -147,8 +155,8 @@ class PhysicsReceiptTest(unittest.TestCase):
                  'evaluator': {'path': '/synthetic/evaluator.py'}, 'agent': {'path': '/synthetic/agent.py'}}
         configs = {}
         for mode in ('A', 'D'):
-            configs[mode] = put_json(self.root / f'config-{mode}.json', {'pinhole_verified': True,
-                'planar_verified': True, 'steering_calibration': [2.8, .6, 0., 9.], 'study_mode': mode})
+            configs[mode] = put_json(self.root / f'config-{mode}.json',
+                {'pinhole_verified': True, 'planar_verified': True, 'study_mode': mode, **measured})
             folder = self.root / 'episodes' / '3255' / '0' / mode / 'attempt-0001'
             (folder / 'carla-recordings').mkdir(parents=True)
             trace, log = input_trace(folder, mode)

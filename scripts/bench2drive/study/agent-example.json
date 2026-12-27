@@ -8,6 +8,17 @@
   "planar_verified": false,
   "pinhole_verified": false,
   "steering_calibration": null,
+  "steering_max_command": null,
+  "longitudinal_calibration": {
+    "speed_mps": null,
+    "coast_throttle": null,
+    "launch_throttle": null,
+    "max_throttle": null,
+    "max_brake": null,
+    "speed_gain": null,
+    "deadband_mps": null
+  },
+  "occlusion_threshold": 0.35,
   "startup_budget_s": 60,
   "frame_budget_s": 6,
   "slow_budget_s": 4,

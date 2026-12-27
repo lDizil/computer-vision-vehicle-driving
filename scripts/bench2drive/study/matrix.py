@@ -25,6 +25,7 @@ B2D_REVISION = "55831bf43c8097404157753afb21990a192c7a6d"
 DEV10 = "drivetransformer_bench2drive_dev10.xml"
 MATRIX = "bench2drive220.xml"
 DATASET = "leaderboard/data"
+CLOSED_LOOP_PROTOCOL_SHA256 = "d25d12912c475ad289b7530495688f1c2c04d1a57e1af5f2a85d0c649c506389"
 EVALUATOR = "leaderboard/leaderboard/leaderboard_evaluator.py"
 CARLA_BINARY = "CarlaUE4/Binaries/Linux/CarlaUE4-Linux-Shipping"
 XML_PINS = {
@@ -306,12 +307,13 @@ def runtime_manifest(spec, profile):
     if (_absolute(common["project_root"], "directory") != ROOT or common.get("pinhole_verified") is not True
             or common.get("planar_verified") is not True):
         raise ValueError("mode configs must share this MV checkout and measured pinhole and navigation calibration")
-    if common.get("synchronous_wait_verified") is not True or not common.get("same_frame_wait_s", 0) > 0:
-        raise ValueError("route study is a lockstep intervention test; run timing independently")
+    _validate_study_wait(common)
     if common.get("observation_stride_ticks", 1) != 1:
         raise ValueError("official study requires every input callback; stride is diagnostic only")
-    if not common.get("steering_calibration"):
-        raise ValueError("turning routes require verified steering calibration")
+    threshold = common.get("occlusion_threshold", .35)
+    if threshold not in (.25, .35):
+        raise ValueError("unrecognized Slow trigger threshold")
+    _validate_actuator_profile(common)
     if (common.get("stereo_restart", False) or common.get("limit_slow_forward_effort", False)
             or common.get("slow_mode", "timed") != "timed" or common.get("camera_profile", "stock") != "stock"):
         raise ValueError("official modes use stock optics and timed interface without diagnostic policy overrides")
@@ -319,8 +321,10 @@ def runtime_manifest(spec, profile):
     launch = common["worker_launch"]
     launcher = _absolute(launch["launcher"], "executable")
     model_manifest = _absolute(launch["manifest"])
-    if _json(model_manifest).get('mac_fast_component_mps') is True:
-        raise ValueError('The Mac MPS diagnostic cannot qualify official runs')
+    model_profile = _json(model_manifest)
+    if model_profile.get('mac_fast_component_mps') is True or model_profile.get('linux_cuda_dino') is True:
+        raise ValueError('Unqualified accelerator diagnostics cannot qualify official runs')
+    _validate_model_checkout(model_profile, project_revision)
     pins = {name: {"path": str(path), "sha256": sha256(path)} for name, path in {
         "agent": AGENT, "evaluator": b2d / EVALUATOR, "evaluator_python": evaluator, "carla_egg": egg,
         "carla_launcher": carla / "CarlaUE4.sh", "carla_binary": carla / CARLA_BINARY,
@@ -337,6 +341,9 @@ def runtime_manifest(spec, profile):
         required.add("official_dev10")
     if not required <= assets.keys():
         raise ValueError(f"missing qualification evidence: {sorted(required - assets.keys())}")
+    calibration = _json(Path(assets["calibration"]["path"]))
+    _validate_calibration_binding(common, calibration)
+    assets.update(_validate_calibration_measurements(calibration))
     _verify_model_load(_json(Path(assets['linux_model_load']['path'])), weights, pins['model_manifest']['sha256'])
     if profile != "smoke":
         assets.update(_validate_smoke_receipt(Path(assets['official_smoke']['path']),
@@ -364,7 +371,132 @@ def runtime_manifest(spec, profile):
                          "project_revision": project_revision},
             "hardware": hardware, "b2d_root": str(b2d), "evaluator_env": env, "files": pins, "weights": weights,
             "evidence": assets, "mode_configs": pinned_configs, "rpc_port": rpc, "traffic_manager_port": tm,
-            "gpu_rank": rank, "record_carla": record, "dedicated_execution_isolation": True}
+            "gpu_rank": rank, "record_carla": record, "occlusion_threshold": threshold, "dedicated_execution_isolation": True}
+
+
+def _validate_study_wait(config):
+    from carla_wire import MAX_STUDY_WAIT_S
+
+    wait, frame, slow = (config.get(key) for key in ("same_frame_wait_s", "frame_budget_s", "slow_budget_s"))
+    if (config.get("synchronous_wait_verified") is not True
+            or not all(type(v) in (int, float) and 0 < v <= 30 for v in (wait, frame, slow))
+            or wait > min(MAX_STUDY_WAIT_S, frame, slow)):
+        raise ValueError("route study requires a bounded same-frame wait within both budgets")
+
+
+def _validate_actuator_profile(config):
+    from carla_route_plan import calibrated_route_pace
+    from carla_steering import SimulatorLongitudinalProfile, SimulatorSteeringProfile
+    from carla_wire import LONGITUDINAL_PROFILE_FIELDS
+
+    steering = config.get("steering_calibration")
+    longitudinal = config.get("longitudinal_calibration")
+    if (type(steering) is not list or len(steering) != 4 or "steering_max_command" not in config
+            or type(longitudinal) is not dict or set(longitudinal) != LONGITUDINAL_PROFILE_FIELDS):
+        raise ValueError("official routes require measured steering and longitudinal control profiles")
+    turn = SimulatorSteeringProfile(*steering, max_command=config["steering_max_command"])
+    effort = SimulatorLongitudinalProfile(**longitudinal)
+    calibrated_route_pace(turn.max_speed_mps)
+    if turn.min_speed_mps != 0. or turn.max_speed_mps > effort.speed_mps[-1]:
+        raise ValueError("both actuator profiles must cover steering from rest through the stated speed range")
+
+
+def _validate_calibration_binding(config, evidence):
+    fields = ("rear_axle_in_actor_ue_m", "steering_calibration", "steering_max_command", "longitudinal_calibration")
+    checks = ("stock_optics_verified", "independent_navigation_verified", "steering_range_reviewed",
+              "longitudinal_range_reviewed", "launch_from_rest_verified", "synchronous_same_frame_wait_verified")
+    if (evidence.get("scope") != "official_guard_review"
+            or any(evidence.get("checks", {}).get(key) is not True for key in checks)
+            or any(key not in evidence or evidence[key] != config.get(key) for key in fields)):
+        raise ValueError("reviewed calibration must match the configured actuator and sensor parameters")
+
+
+def _validate_calibration_measurements(review):
+    from carla_wire import CAMERA_NAMES
+
+    if (review.get("schema"), review.get("route_id"), review.get("town")) != (
+            "mv-smoke-reviewed-calibration-v1", "3255", "Town13"):
+        raise ValueError("reviewed calibration must identify the measured Town13 profile")
+    if type(review.get("reviewer")) is not str or not review["reviewer"].strip():
+        raise ValueError("name the calibration reviewer")
+    declared = review.get("references", {})
+    required = ("optics", "physics", "closed_loop", "closed_loop_protocol")
+    if not set(required) <= declared.keys():
+        raise ValueError("reviewed calibration requires optical, navigation and closed-loop evidence")
+    raw = {name: _file_reference(declared[name]) for name in required}
+    if raw["closed_loop_protocol"]["sha256"] != CLOSED_LOOP_PROTOCOL_SHA256:
+        raise ValueError("closed-loop controller calibration used an unexpected test protocol")
+    optics, physics, closed, protocol = (_json(Path(raw[name]["path"])) for name in required)
+    cameras = optics.get("cameras", {})
+    if (optics.get("result") != "observed_within_lab_tolerances" or optics.get("carla_versions") != ["0.9.15"]*2
+            or set(cameras) != set(CAMERA_NAMES) or any(row.get("passed") is not True for row in cameras.values())):
+        raise ValueError("all six stock cameras must pass the measured optics check")
+    nav = physics.get("map_profile", {})
+    conditions = ("all_cases_completed", "complete_calibration_samples", "sensor_agreement_in_sample",
+                  "planar_assumption_agrees_in_sample")
+    if (physics.get("client_server_versions") != ["0.9.15"]*2
+            or physics.get("vehicle_blueprint") != "vehicle.lincoln.mkz_2020"
+            or (nav.get("route_id"), nav.get("route_sha256")) != ("3255", XML_PINS[DEV10])
+            or not physics.get("cases")
+            or any(c.get("geometry", {}).get("gnss_mount_actor_m") != review["rear_axle_in_actor_ue_m"]
+                   for c in physics["cases"])
+            or any(physics.get("findings", {}).get(k) is not True for k in conditions)):
+        raise ValueError("navigation must pass on the measured Town13 route and mounting")
+    _validate_closed_loop_calibration(closed, protocol, review)
+    return {f"calibration_{name}": reference for name, reference in raw.items()}
+
+
+def _validate_closed_loop_calibration(summary, protocol, review):
+    fields = ("rear_axle_in_actor_ue_m", "steering_calibration", "steering_max_command", "longitudinal_calibration")
+    expected = {(case["name"], n): {stage["name"]: stage["ticks"] for stage in case["schedule"]}
+                for case in protocol["cases"] for n in range(protocol["repeats"])}
+    required = {"speed_ladder", "no_twitch_ramp", "left_1.5mps", "right_1.5mps", "left_3.4mps", "right_3.4mps"}
+    cases = summary.get("cases", [])
+    core_checks = {"sensor_speed", "fallback_rate"}
+    stop_checks = core_checks | {"stop_s", "stop_distance_m", "remain_stopped"}
+    speed_checks = core_checks | {"speed_mae", "speed_p95"}
+    if (protocol.get("sim_dt_s") != .05 or protocol.get("repeats") != 2 or {k for k,_ in expected} != required
+            or protocol.get("thresholds", {}).get("maximum_scored_phase_fallback_rate") != .02
+            or summary.get("passed") is not True or summary.get("failure") is not None
+            or summary.get("filter_ax") is not True or len(cases) != len(expected)
+            or summary.get("configuration") != {key:review[key] for key in fields}):
+        raise ValueError("closed-loop controller calibration did not pass the declared sensor-only test")
+    measured = summary.get("controller", {}).get("code_sha256", {})
+    if any(measured.get(name) != sha256(ROOT / f"scripts/bench2drive/{name}.py")
+           for name in ("carla_adapter", "carla_steering", "carla_navfix")):
+        raise ValueError("closed-loop controller code differs from the measured code")
+    slots = set()
+    for case in cases:
+        key = case.get("case"), case.get("repeat")
+        phases = {row["stage"]: row["frames"] for row in case["scores"]}
+        if (key in slots or phases != expected.get(key) or len(case["scores"]) != len(phases)
+                or case.get("passed") is not True or case.get("collisions") != []):
+            raise ValueError("missing or failed closed-loop controller calibration case")
+        for stage in case["scores"]:
+            name, actual = stage["stage"], stage.get("checks", {})
+            if name == "rest":
+                continue
+            if name == "stop":
+                mandatory = stop_checks
+            elif name == "turn":
+                mandatory = speed_checks | {"curvature"}
+            elif name.endswith("_ramp"):
+                mandatory = core_checks | {"ramp_tracking_p95"}
+            else:
+                mandatory = speed_checks | {"time_to_target", "overshoot", "straight_heading"}
+            if not mandatory <= actual.keys() or any(v is not True for v in actual.values()):
+                raise ValueError("missing or failed closed-loop controller calibration case")
+        slots.add(key)
+
+
+def _validate_model_checkout(profile, revision):
+    from .native_profile import PINNED_RUNTIME
+    from native_worker_factory import FACTORY_PATH, PACE_PATH, WORKER_PATH
+
+    if (profile.get("repository") != str(ROOT) or profile.get("repository_head") != revision
+            or any(profile.get("repository_sources", {}).get(name) != sha256(ROOT/name)
+                   for name in (WORKER_PATH, FACTORY_PATH, PACE_PATH, *PINNED_RUNTIME))):
+        raise ValueError("the model manifest must pin the current study checkout and its controller sources")
 
 
 def _verify_model_load(load, weights, manifest_sha256):
@@ -395,7 +527,7 @@ def freeze(run_dir, profile, dev_xml, final_xml, tuning=None, runtime=None):
         qualification["runtime_spec"] = {"path": str(runtime.resolve()), "sha256": sha256(runtime)}
     manifest = {
         "schema_version": 1, "scope": "official_bench2drive", "profile": profile, "created_utc": _stamp(),
-        "bench2drive_revision": B2D_REVISION, "carla_version": "0.9.15", "track": "SENSORS", "mode_policy": _study_arm_policy(),
+        "bench2drive_revision": B2D_REVISION, "carla_version": "0.9.15", "track": "SENSORS", "mode_policy": _study_arm_policy(qualification.get("occlusion_threshold", .35)),
         "xml_sha256": XML_PINS, "upstream_source_sha256": UPSTREAM_PINS, "routes": routes, "seeds": list(seeds), "modes": list(modes),
         "planned_episodes": len(seeds) * len(modes) * len(routes), "qualification": qualification,
         "dev10_overlap": inventory["dev10_overlap"], "exclusion_reasons": inventory["exclusion_reasons"],
@@ -465,7 +597,8 @@ def _attempts(episode):
 
 
 
-def _study_arm_policy():
+def _study_arm_policy(threshold=.35):
+    from study.adaptive_trigger import parameters
     return {
         'A': {'fast':'shared','geometry_extra':False,'slow':False,'safety_veto':False},
         'B': {'fast':'shared','geometry_extra':True,'slow':False,'safety_veto':False},
@@ -473,7 +606,11 @@ def _study_arm_policy():
         'D': {'fast':'shared','geometry_extra':False,'slow':True,'safety_veto':True},
         'common': {'routes':'stock six cameras, GNSS/IMU/speed, GPS plan only',
                    'wall_profile':'bounded same-frame lockstep; never qualifies continuous timing',
-                   'trigger':'Fast predicted contact within 2.5s OR current braking-corridor unseen fraction > 0.35',
+                   **parameters(),
+                   'occlusion_threshold': threshold,
+                   'trigger':f'Fast contact within 2.5s, unseen fraction > {threshold}, or recent brake advice against current throttle',
+                   'overlap_rule':'Recheck a stable single rear overlap during straight braking within 250ms after no proposal; never suppress new entries.',
+                   'visibility_rule':'First or new contact always eligible. In an unseen episode add early checks on a rising fraction or Fast brake-to-gas. No old command reuse.',
                    'braking_corridor':'0.3s reaction + v^2/(2*4m/s^2), sampled every 50ms along Fast lead',
                    'precision':'fresh frame + exact plan association + common kinematics and controller',
                    'slow_capacity':'one in flight, no queue, at least two admissible Fast candidates'},
@@ -742,7 +879,7 @@ def _official_run(run_dir, limit, retry_technical, max_attempts):
         expected = [row for row in rows if manifest["profile"] != "smoke" or row["route_id"] == "3255"]
         seeds, modes = map(list, PROFILES[manifest["profile"]])
         if (manifest["seeds"] != seeds or manifest["modes"] != modes or manifest["routes"] != expected
-                or manifest.get('mode_policy') != _study_arm_policy()):
+                or manifest.get('mode_policy') != _study_arm_policy(config['occlusion_threshold'])):
             raise ValueError("manifest differs from the frozen official route matrix")
         carla_root = Path(config["evaluator_env"]["CARLA_ROOT"])
         with (carla_root / "CarlaUE4.sh").open("rb") as launcher:

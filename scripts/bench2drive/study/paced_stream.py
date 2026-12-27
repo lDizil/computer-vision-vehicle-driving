@@ -181,7 +181,10 @@ def _run(mode,launcher,manifest,root,samples,ticks,warmup,stride):
         if mode=='A' or ready is None:
             continue
         trigger=receipt.get('trigger')
-        row['trigger']=trigger if trigger in ('launched','busy','not_triggered') else 'not_triggered'
+        row['trigger']=trigger if trigger in ('launched','busy','visibility_cooldown','overlap_cooldown') else 'not_triggered'
+        for field in ('trigger_profile', 'visibility_rise_pp', 'brake_memory_us', 'trigger_reason', 'overlap_repeat_us', 'next_entry_s'):
+            row[field] = receipt.get(field)
+        row['visibility_repeat_us']=receipt.get('visibility_repeat_us')
         if trigger=='launched':
             request=receipt['slow_request_id']
             done=completions.get(request)

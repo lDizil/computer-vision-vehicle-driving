@@ -37,6 +37,8 @@ def summarize(trace, log, mode):
     row = dict(mode=mode,scope='mac_local_1x_2_hz_sampled_only',physical_ticks=len(ticks),
                wall_duration_s=metrics['wall_elapsed_s'],capture_opportunities=len(captures),worker_receipts=len(frames),
                slow_launches=len(seen),slow_launch_share=len(seen)/len(captures),
+               slow_overlap_cooldown=sum(f.get('trigger')=='overlap_cooldown' for f in frames),
+               slow_visibility_cooldown=sum(f.get('trigger')=='visibility_cooldown' for f in frames),
                slow_busy=sum(f.get('trigger')=='busy' for f in frames),slow_completion_receipts=len(latency),
                slow_missing_end=len(seen)-len(latency),slow_executed_commands=metrics['leased_primary_admissions']+metrics.get('accepted_slow_revisions',0),
                slow_receipts_within_300_ms=sum(t<=300 for t in latency),candidate_fresh_commands=len(fresh),

@@ -11,6 +11,7 @@ from hybrid_drive.contracts.sensors import CameraSnapshot
 from hybrid_drive.contracts.trajectory import Trajectory
 from hybrid_drive.fast.forecast_proposals import (
     _BRAKING_REFINEMENT, _PROFILES, _SCORE_SUBSTEPS, _TOUCH_TOL_M, _ordered_objects, _planning_profile_x, ProposalDiagnostic,
+    contact_diagnostic,
 )
 from hybrid_drive.fast.pairwise_road_rank import rank_paired_road_candidates
 from hybrid_drive.fast.scene_fast_runtime import FastSceneResult, ROAD_MARGIN
@@ -115,8 +116,8 @@ def _arc_poses(distance,k):
 
 
 def curved_diagnostics(arcs,turn,actors,motion,*,prefix='turn-', maintain=None):
-    if not actors:
-        return tuple(ProposalDiagnostic(c.candidate_id,None,None,0,()) for c in arcs)
+    if not arcs:
+        return ()
     # Compare against the same sub-sample grid and motion as the straight
     # planner. A contact between stored poses must not disappear on a turn.
     trajectory=(maintain or arcs[0]).trajectory
@@ -124,11 +125,12 @@ def curved_diagnostics(arcs,turn,actors,motion,*,prefix='turn-', maintain=None):
     speed=trajectory.poses[0,0]/trajectory.interval_s if motion is None else max(0.,motion.vx_mps)
     profiles=dict((*_PROFILES,*_BRAKING_REFINEMENT))
     observed=_ordered_objects(actors)
-    centers=np.array([a.center_xyz[:2] for a in observed])[:,None,:]
-    velocities=np.array([a.velocity_xy for a in observed])[:,None,:]
-    positions=centers+velocities*times[None,:,None]
-    axes=_rotation(np.array([a.yaw for a in observed]))
-    extent=np.array([[a.size_wlh[1]/2,a.size_wlh[0]/2] for a in observed])
+    if observed:
+        centers=np.array([a.center_xyz[:2] for a in observed])[:,None,:]
+        velocities=np.array([a.velocity_xy for a in observed])[:,None,:]
+        positions=centers+velocities*times[None,:,None]
+        axes=_rotation(np.array([a.yaw for a in observed]))
+        extent=np.array([[a.size_wlh[1]/2,a.size_wlh[0]/2] for a in observed])
     diagnostics=[]
     for candidate in arcs:
         distance=_planning_profile_x(times,speed,profiles[candidate.candidate_id.removeprefix(prefix)],
@@ -136,20 +138,17 @@ def curved_diagnostics(arcs,turn,actors,motion,*,prefix='turn-', maintain=None):
         poses=_arc_poses(distance,turn.curvature_m_inv)
         if not np.allclose(poses[_SCORE_SUBSTEPS::_SCORE_SUBSTEPS],candidate.trajectory.poses,atol=1e-10,rtol=0.):
             raise ValueError('Dense turn diagnostics must follow the actual proposal')
+        dense = tuple(map(tuple, poses.tolist()))
+        if not observed:
+            diagnostics.append(ProposalDiagnostic(candidate.candidate_id,None,None,0,(),dense_poses=dense))
+            continue
         gaps=_separating_gap(positions,axes,extent,poses)
         gaps[np.abs(gaps)<=_TOUCH_TOL_M]=0.
-        diagnostics.append(_diagnostic(candidate.candidate_id,gaps,times,observed))
+        diagnostics.append(contact_diagnostic(candidate.candidate_id,gaps,times,observed,dense_poses=dense))
     return tuple(diagnostics)
-
-
-def _diagnostic(name,gaps,times,actors):
-    touching = gaps<=0.
-    steps = np.flatnonzero(touching.any(axis=0))
-    return ProposalDiagnostic(name,float(gaps.min()),float(times[steps[0]]) if len(steps) else None,len(steps),
-                              tuple(a.object_id for a,hit in zip(actors,touching.any(axis=1),strict=True) if hit))
 
 
 def _priority(index,row):
     if row.first_overlap_s is None:
         return (0,0,0.,0.,index)
-    return (1,row.overlap_sample_count,-row.first_overlap_s,-row.min_axis_gap_m,index)
+    return (1,row.initial_front_priority,row.overlap_sample_count,-row.first_overlap_s,-row.min_axis_gap_m,index)

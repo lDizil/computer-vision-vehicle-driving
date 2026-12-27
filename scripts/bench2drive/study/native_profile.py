@@ -1,7 +1,6 @@
 """Build a local manifest from the verified MV-evidence model layout (no downloads)."""
 
 import argparse
-from hashlib import file_digest
 import importlib.metadata
 import json
 from pathlib import Path
@@ -9,6 +8,7 @@ import platform
 import sys
 
 from native_worker_factory import ACCELERATION_SOURCES, FACTORY_PATH, PACE_PATH, WORKER_PATH, _LINUX_CUDA_DINO_PACKAGES, _MODEL_ASSETS
+from study.diagnostics_io import file_sha256 as digest
 
 
 ADAPTERS = {'metric_observer':'metric_observer/metric_observer.py',
@@ -17,20 +17,16 @@ ADAPTERS = {'metric_observer':'metric_observer/metric_observer.py',
 SOURCE_COMMIT = '4ec96edf0e7d9e80fbd75ef22e1d51a937d3a750'
 PACKAGES = ('torch','torchvision','numpy','opencv-python-headless','pillow','transformers',
             'safetensors','regex','tokenizers','huggingface-hub')
-PINNED_RUNTIME = ('scripts/bench2drive/study/policy.py','scripts/bench2drive/carla_wire.py',
+PINNED_RUNTIME = ('scripts/bench2drive/study/adaptive_trigger.py','scripts/bench2drive/study/policy.py','scripts/bench2drive/carla_wire.py',
                   'scripts/bench2drive/carla_adapter.py','scripts/bench2drive/carla_steering.py',
                   'scripts/bench2drive/carla_navfix.py','scripts/bench2drive/carla_route_plan.py',
                   'scripts/bench2drive/mv_bench2drive_agent.py',
                   'src/hybrid_drive/experiments/object_time_hybrid.py','src/hybrid_drive/experiments/route_guidance.py',
                   'src/hybrid_drive/neural/scene_bridge.py','src/hybrid_drive/neural/paired_scene_risk.py',
                   'src/hybrid_drive/neural/pretrained_alignment.py','src/hybrid_drive/neural/surround_features.py',
+                  'src/hybrid_drive/safety/timed_contact.py','src/hybrid_drive/safety/timed_veto.py',
+                  'src/hybrid_drive/fast/forecast_proposals.py',
                   'src/hybrid_drive/experiments/curved_fast.py','src/hybrid_drive/neural/native_scene_backbones.py')
-
-
-def digest(path):
-    with path.open('rb') as handle:
-        return file_digest(handle,'sha256').hexdigest()
-
 
 
 def _reference(path):

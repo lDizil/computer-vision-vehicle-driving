@@ -8,7 +8,7 @@ import numpy as np
 
 from hybrid_drive.contracts.planning import CandidateSet
 from hybrid_drive.fast.forecast_proposals import (
-    _EGO_FRONT_M, _EGO_REAR_M, _EGO_WIDTH_M, _TOUCH_TOL_M, _ordered_objects,
+    _EGO_FRONT_M, _EGO_REAR_M, _EGO_WIDTH_M, _SCORE_SUBSTEPS, _TOUCH_TOL_M, _ordered_objects,
 )
 
 
@@ -53,10 +53,10 @@ class TimedContacts:
         )
 
     def matches(self, plan: CandidateSet) -> bool:
-        return (self.snapshot_id, self.plan_sha256, self.ref_time_s, self.candidate_ids, self.times_s) == (
-            plan.snapshot_id, plan.candidates_hash, plan.t_ref_s, tuple(c.candidate_id for c in plan.candidates),
-            tuple(np.r_[0.,plan.candidates[0].trajectory.times_s]),
-        )
+        trajectory = plan.candidates[0].trajectory
+        return (self.snapshot_id, self.plan_sha256, self.ref_time_s, self.candidate_ids) == (
+            plan.snapshot_id, plan.candidates_hash, plan.t_ref_s, tuple(c.candidate_id for c in plan.candidates)
+        ) and self.times_s in (tuple(np.r_[0., trajectory.times_s]), tuple(_dense_times(trajectory)))
 
     def compare(self, before_id: str, alternative_id: str, visible: frozenset[str], *,
                 unlocalized_at_anchor: frozenset[str] = frozenset()) -> ContactContrast:
@@ -124,20 +124,42 @@ class TimedContacts:
         return ContactWitness(self.actor_ids[actor],self.times_s[step+1],float(before[actor,step]),float(alternative[actor,step]))
 
 
-def measure_timed_contacts(plan: CandidateSet, actors) -> TimedContacts:
-    """Box geometry at the actual candidate samples; not a continuous test."""
+def _dense_times(trajectory):
+    return np.arange(trajectory.num_poses * _SCORE_SUBSTEPS + 1) * (trajectory.interval_s / _SCORE_SUBSTEPS)
+
+
+def _paths(plan, diagnostics):
+    if diagnostics is None:
+        return np.r_[0.,plan.candidates[0].trajectory.times_s], [
+            np.vstack((np.zeros((1,3)), c.trajectory.poses)) for c in plan.candidates]
+    times = _dense_times(plan.candidates[0].trajectory)
+    by_id = {d.candidate_id:d.dense_poses for d in diagnostics}
+    if len(by_id) != len(diagnostics):
+        raise ValueError('Duplicate dense candidate identity')
+    paths = []
+    for c in plan.candidates:
+        points = np.asarray(by_id.get(c.candidate_id, ()), dtype=np.float64)
+        if (points.shape != (len(times),3) or not np.isfinite(points).all() or np.any(points[0])
+                or not np.allclose(points[_SCORE_SUBSTEPS::_SCORE_SUBSTEPS], c.trajectory.poses,
+                                   rtol=0., atol=1e-10)):
+            raise ValueError('Dense samples must describe this exact Fast trajectory')
+        paths.append(points)
+    return times, paths
+
+
+def measure_timed_contacts(plan: CandidateSet, actors, *, diagnostics=None) -> TimedContacts:
+    """Use stored waypoints or Fast's exact dense poses, including jerk and curvature."""
     measured = _ordered_objects(actors)
     if len(measured)>1024 or len(plan.candidates)>8 or plan.candidates[0].trajectory.num_poses>12:
         raise ValueError('Unbounded timed footprint comparison')
-    times = np.r_[0.,plan.candidates[0].trajectory.times_s]
+    times, paths = _paths(plan, diagnostics)
     blocks = np.empty((len(plan.candidates),len(measured),len(times)),dtype='<f8')
     if measured:
         centers = np.array([actor.center_xyz[:2] for actor in measured])[:,None,:]
         pos = centers + np.array([actor.velocity_xy for actor in measured])[:,None,:]*times[None,:,None]
         facing = _rotation(np.array([actor.yaw for actor in measured]))
         dimensions = np.array([[actor.size_wlh[1]/2,actor.size_wlh[0]/2] for actor in measured])
-        for i,candidate in enumerate(plan.candidates):
-            poses = np.vstack((np.zeros((1,3)),candidate.trajectory.poses))
+        for i,poses in enumerate(paths):
             blocks[i] = _separating_gap(pos,facing,dimensions,poses)
         blocks[np.abs(blocks)<=_TOUCH_TOL_M] = 0.
         if not np.isfinite(blocks).all():

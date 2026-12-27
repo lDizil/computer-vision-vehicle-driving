@@ -44,15 +44,22 @@ def _ready(ego, tick, road):
 
 def _command(choice, motion, calibration):
     if choice.candidate_id is not None:
-        direct = _longitudinal_command(choice.trajectory,motion)
+        direct = _longitudinal_command(choice.trajectory,motion,None)
         if direct is not None:
             return direct
         curve = request_steering(choice.trajectory,motion,calibration,allow_calibrated_zero_speed=True)
         if curve is not None:
-            effort = _longitudinal_effort(curve.first_interval_arc_m,motion,.5,slack=1e-8)
+            effort = _longitudinal_effort(curve.first_interval_arc_m,motion,.5,None)
             if effort is not None:
                 return (curve.ue_steer,*effort)
     return (0.,0.,1.)
+
+
+def test_global_plan_never_requests_pace_above_the_calibrated_ceiling():
+    path = [({'lat': 0., 'lon': float(x), 'z': 0.}, None) for x in range(20)]
+    route = GpsRoutePlan(path, max_pace_mps=4.65)
+    fix = NavFix(FrameStamp('fixture',0,0), (0.,0.,0.,0.,0.,0.), (0.,0.,0.,0.))
+    assert route.preview(fix,lambda gps:(gps[1],gps[0],gps[2])).approach_speed_mps == 4.65
 
 
 @pytest.mark.parametrize('direction,start_speed', [(1,0.),(-1,6.)])

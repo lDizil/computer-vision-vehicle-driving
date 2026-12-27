@@ -26,7 +26,9 @@ _CUDA_DINO_DEVICE_NODES = ("/dev/nvidia0", "/dev/nvidiactl", "/dev/nvidia-uvm")
 _WORKER_OPTIONS = frozenset((
     "--session", "--rear-axle-in-actor-ue-m", "--pinhole-verified", "--reply-budget-s", "--slow-budget-s",
     "--same-frame-wait-s", "--paused-simulator", "--slow-mode", "--surface-lab-delivery-lag-s",
-    "--camera-profile", "--stereo-restart", "--trace-frames", "--study-mode", "--study-audit-frame", "--study-seed", "--study-review-poll", "--study-capture-bank", "--steering-calibration", "--limit-slow-forward-effort",
+    "--camera-profile", "--stereo-restart", "--trace-frames", "--study-mode", "--study-audit-frame", "--study-seed", "--study-review-poll", "--study-capture-bank", "--steering-calibration",
+    "--steering-max-command", "--longitudinal-calibration", "--clear-history-on-gap", "--study-threshold",
+    "--limit-slow-forward-effort",
 ))
 _SPARSE_DEPS = ("conv_module.py", "fpn.py", "resnet.py", "res_layer.py", "transformer.py")
 _SPARSE_OFFICIAL = (

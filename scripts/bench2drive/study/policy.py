@@ -1,13 +1,17 @@
 """Opt-in A/B/C/D intervention policy for the simulated Bench2Drive study."""
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
 import sys
 from time import monotonic
 
 import numpy as np
+
+from carla_wire import FrameStamp
+from carla_adapter import preview_control
+from study.adaptive_trigger import Schedule, parameters, TRIGGER_PROFILE, VISIBILITY_REPEAT_US
 
 from hybrid_drive.contracts.slow import SlowRequest
 from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
@@ -26,6 +30,8 @@ OCCLUSION_THRESHOLD = .35
 REACTION_S = .30
 DECELERATION_MPS2 = 4.
 CORRIDOR_STEP_S = .05
+CORRIDOR_VERSION = 'swept-positive-area-v1'
+_EPS_M = 1e-9
 
 
 @dataclass(frozen=True)
@@ -33,12 +39,19 @@ class TriggerEvidence:
     fast_contact_time_s: float | None = None
     occluded_cells: int | None = None
     corridor_cells: int | None = None
+    lead: str | None = None
+    initial_overlaps: tuple = ()
+    next_entry_s: float | None = None
+    threshold: float = OCCLUSION_THRESHOLD
 
     @property
     def triggered(self):
-        return (self.fast_contact_time_s is not None or
-                (self.corridor_cells is not None and self.corridor_cells > 0
-                 and self.occluded_cells / self.corridor_cells > OCCLUSION_THRESHOLD))
+        return self.fast_contact_time_s is not None or self.visibility_triggered
+
+    @property
+    def visibility_triggered(self):
+        return (self.corridor_cells is not None and self.corridor_cells > 0
+                and self.occluded_cells / self.corridor_cells > self.threshold)
 
 
 def fast_fingerprint(plan):
@@ -54,11 +67,11 @@ def trigger_evidence(ready, lead):
     t = row.first_overlap_s
     contact = t if t is not None and 0 <= t <= HORIZON_S else None
     road = ready.forecast.current_road  # Never take coverage from the previous observation.
-    if road is None:
-        return TriggerEvidence(contact)
-    candidate = next(c for c in ready.plan.candidates if c.candidate_id == lead)
-    unseen, total = _unobserved_corridor(candidate.trajectory, ready.motion.vx_mps, road)
-    return TriggerEvidence(contact, unseen, total)
+    unseen = total = None
+    if road is not None:
+        candidate = next(c for c in ready.plan.candidates if c.candidate_id == lead)
+        unseen, total = _unobserved_corridor(candidate.trajectory, ready.motion.vx_mps, road)
+    return TriggerEvidence(contact, unseen, total, lead, row.initial_overlaps, row.next_entry_s)
 
 
 def _unobserved_corridor(trajectory, measured_speed, road):
@@ -71,39 +84,86 @@ def _unobserved_corridor(trajectory, measured_speed, road):
     stop_m = speed * REACTION_S + speed**2 / (2 * DECELERATION_MPS2)
     poses = np.vstack(([0., 0., 0.], trajectory.poses))
     stamps = np.r_[0., trajectory.times_s]
-    # The hard bound is part of the pilot mask's resolution contract.
-    times = np.arange(0., min(HORIZON_S, stamps[-1]) + 1e-10, CORRIDOR_STEP_S)
     distance = np.r_[0., np.linalg.norm(np.diff(poses[:, :2], axis=0), axis=1).cumsum()]
     if stop_m <= 0. or distance[-1] <= 0.:
         return 0, 0
-    end_m = min(stop_m, distance[-1])
-    # Include the exact clipped endpoint in addition to the nominal 50 ms samples.
-    ends = np.flatnonzero(distance >= end_m)
-    end_index = int(ends[0])
-    end_s = stamps[end_index - 1] + (stamps[end_index] - stamps[end_index - 1]) * (
-        (end_m - distance[end_index - 1]) / (distance[end_index] - distance[end_index - 1]))
-    times = np.r_[times[times <= end_s], end_s]
+    end_m = min(stop_m, float(np.interp(HORIZON_S, stamps, distance)))
+    if end_m <= _EPS_M:
+        return 0, 0
+    # A coarse cell can contain new swept area even when its centre misses
+    # the car or another part of that cell was under the car at t=0.
+    grid = road.grid
+    if not np.any(poses[:, 1:]) and np.all(np.diff(poses[:, 0]) >= 0.):
+        rows = _interior_indices(_EGO_FRONT_M, _EGO_FRONT_M + end_m, grid.x_min, grid.step_m)
+        cols = _interior_indices(-_EGO_WIDTH_M / 2, _EGO_WIDTH_M / 2, grid.y_min, grid.step_m)
+        return _coverage(road, rows[:, None], cols[None, :])
+
+    # Include the clipped endpoint; if the path stops, take the first arrival.
+    end_index = int(np.searchsorted(distance, end_m))
+    end_s = np.interp(end_m, distance[end_index-1:end_index+1], stamps[end_index-1:end_index+1])
+    times = np.r_[np.arange(0., end_s, CORRIDOR_STEP_S), end_s]
     x, y = (np.interp(times, stamps, xy)[:, None, None] for xy in poses[:, :2].T)
     yaw = np.interp(times, stamps, np.unwrap(poses[:, 2]))[:, None, None]
-    step = road.grid.step_m
-    # Extend the grid lattice beyond its bounds; such cells are unobserved, not
-    # silently dropped. The fixed lattice origin is part of the mask contract.
-    reach = max(_EGO_FRONT_M, _EGO_REAR_M) + _EGO_WIDTH_M / 2
-    rows, cols = (np.arange(int(np.floor((v.min() - reach - origin) / step)),
-                           int(np.floor((v.max() + reach - origin) / step)) + 1)
-                  for v, origin in ((x, road.grid.x_min), (y, road.grid.y_min)))
-    px = road.grid.x_min + (rows[:, None] + .5) * step
-    py = road.grid.y_min + (cols[None, :] + .5) * step
-    gx, gy = px - x, py - y
+    return _turn_coverage(road, x, y, yaw)
+
+
+def _interior_indices(low, high, origin, step):
+    return np.arange(int(np.floor((low - origin + _EPS_M) / step)),
+                     int(np.ceil((high - origin - _EPS_M) / step)))
+
+
+def _coverage(road, rows, cols):
+    rows, cols = np.broadcast_arrays(rows, cols)
+    valid = ((rows >= 0) & (rows < road.grid.rows) & (cols >= 0) & (cols < road.grid.cols))
+    covered = int(road.known[rows[valid], cols[valid]].sum())
+    return rows.size - covered, rows.size
+
+
+def _split_axis(low, high, origin, step, start, stop):
+    # Split only at the two edges of the initial car. A piece is now either
+    # fully inside or fully outside the initial footprint along this axis.
+    indices = _interior_indices(low, high, origin, step)
+    edges = origin + np.arange(indices[0], indices[-1] + 2) * step
+    edges = np.unique(np.r_[edges, start, stop])
+    half = np.diff(edges) / 2
+    keep = half > _EPS_M
+    center = (edges[:-1] + half)[keep]
+    parents = np.floor((center - origin) / step).astype(int)
+    return center, half[keep], parents
+
+
+def _turn_coverage(road, x, y, yaw):
+    grid = road.grid
+    half_width = _EGO_WIDTH_M / 2
+    half_length = (_EGO_FRONT_M + _EGO_REAR_M) / 2
+    offset = (_EGO_FRONT_M - _EGO_REAR_M) / 2
     c, s = np.cos(yaw), np.sin(yaw)
-    fx, fy = gx * c + gy * s, -gx * s + gy * c
-    swept = ((fx >= -_EGO_REAR_M) & (fx <= _EGO_FRONT_M) & (abs(fy) <= _EGO_WIDTH_M / 2)).any(axis=0)
-    swept &= ~((px >= -_EGO_REAR_M) & (px <= _EGO_FRONT_M) & (abs(py) <= _EGO_WIDTH_M / 2))
-    keep_x = (0 <= rows) & (rows < road.grid.rows)
-    keep_y = (0 <= cols) & (cols < road.grid.cols)
-    covered = int((swept[np.ix_(keep_x, keep_y)] & road.known[np.ix_(rows[keep_x], cols[keep_y])]).sum())
-    total = int(swept.sum())
-    return total - covered, total
+    cx, cy = x + offset * c, y + offset * s
+    span_x = half_length * abs(c) + half_width * abs(s)
+    span_y = half_length * abs(s) + half_width * abs(c)
+    px, hx, rows = _split_axis((cx-span_x).min(), (cx+span_x).max(), grid.x_min, grid.step_m,
+                               -_EGO_REAR_M, _EGO_FRONT_M)
+    py, hy, cols = _split_axis((cy-span_y).min(), (cy+span_y).max(), grid.y_min, grid.step_m,
+                               -half_width, half_width)
+    # Separating-axis test on the two grid axes and the two vehicle axes.
+    # Limit temporary arrays even for a fine grid and a long diagonal plan.
+    touched = []
+    batch = max(1, 200_000 // (len(x) * len(py)))
+    dy = py - cy
+    for start in range(0, len(px), batch):
+        block = slice(start, start + batch)
+        dx, width = px[block, None] - cx, hx[block, None]
+        hit = ((abs(dx) < span_x + width - _EPS_M) &
+               (abs(dy) < span_y + hy - _EPS_M) &
+               (abs(dx*c + dy*s) < half_length + width*abs(c) + hy*abs(s) - _EPS_M) &
+               (abs(dy*c - dx*s) < half_width + width*abs(s) + hy*abs(c) - _EPS_M))
+        initial_x = (px[block] >= -_EGO_REAR_M) & (px[block] <= _EGO_FRONT_M)
+        initial = initial_x[:, None] & (abs(py) <= half_width)
+        i, j = np.nonzero(hit.any(axis=0) & ~initial)
+        touched.append(np.column_stack((rows[block][i], cols[j])))
+    # Pieces and time samples do not get extra votes in the visibility ratio.
+    unique = np.unique(np.concatenate(touched), axis=0)
+    return _coverage(road, unique[:, 0], unique[:, 1])
 
 
 def _geometry_only(ready, fast):
@@ -114,6 +174,7 @@ def _geometry_only(ready, fast):
     forecast = ready.forecast
     contacts = measure_timed_contacts(ready.plan, forecast.scene.boxes)
     actor_ids = frozenset(contacts.actor_ids)
+    dense = measure_timed_contacts(ready.plan, forecast.scene.boxes, diagnostics=forecast.base.diagnostics)
     road_order = {(r.left_id, r.right_id) if r.winner_id == r.left_id else (r.right_id, r.left_id)
                   for r in forecast.paired_road.comparisons if r.winner_id is not None}
     supported = []
@@ -124,7 +185,9 @@ def _geometry_only(ready, fast):
         delta = contacts.compare(lead, name, actor_ids)
         if (delta.supports_switch and not (delta.introduced or delta.deepened_contact
                                            or delta.prolonged_initial_contact or delta.initial_overlap_actors)):
-            supported.append(name)
+            extra = dense.compare(lead, name, actor_ids)
+            if not (extra.introduced or extra.deepened_contact or extra.prolonged_initial_contact):
+                supported.append(name)
     if not supported:
         return fast
     preferred = min(supported, key=lambda name: contacts.residual_risk(name, actor_ids, frozenset()))
@@ -138,17 +201,34 @@ class _Review:
     fast: LiveFrameDecision
     request: SlowRequest
     future: object
+    stamp: FrameStamp
+    guided: bool
 
 
 class StudyPolicy:
-    def __init__(self, backend, mode, slow_budget_s):
+    def __init__(self, backend, mode, slow_budget_s, *, steering_profile=None, longitudinal_profile=None,
+                 occlusion_threshold=OCCLUSION_THRESHOLD):
         if mode not in MODES:
             raise ValueError('Expected precisely one study mode A/B/C/D')
+        if occlusion_threshold not in (.25, .35):
+            raise ValueError('Expected a prespecified visibility threshold')
+        self._threshold = occlusion_threshold
         self._backend, self._mode, self._budget = backend, mode, slow_budget_s
         self._arbiter = SafetyArbiter(_LIMITS, _BRAKING)
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mv-study-slow') if mode in ('C', 'D') else None
         self._flight = None
         self._review = None
+        self._schedule = Schedule()
+        self._steering, self._pedals = steering_profile, longitudinal_profile
+
+    def _preview(self, ready, candidate_id, guided):
+        if candidate_id is None:
+            return None
+        for candidate in ready.plan.candidates:
+            if candidate.candidate_id == candidate_id:
+                return preview_control(candidate.trajectory, ready.current.motion, self._pedals, self._steering,
+                                       allow_calibrated_zero_speed=guided)
+        return None
 
     def advance(self, pair, *, deadline, wait_s, trace, route_intent=None, input_audit=False, capture_bank=False,
                 continuous=False):
@@ -177,9 +257,14 @@ class StudyPolicy:
                          candidate_poses=[{'candidate_id':c.candidate_id,'interval_s':c.trajectory.interval_s,
                                            'ego_poses':c.trajectory.poses.tolist()} for c in plan.candidates],
                          fast_eligible_ids=[a.candidate_id for a in original.selection.assessments if a.report.within_limits])
-        evidence = trigger_evidence(ready, lead)
+        evidence = replace(trigger_evidence(ready, lead), threshold=self._threshold)
         trace.update(fast_contact_time_s=evidence.fast_contact_time_s, occluded_cells=evidence.occluded_cells,
-                     corridor_cells=evidence.corridor_cells)
+                     corridor_cells=evidence.corridor_cells, corridor_version=CORRIDOR_VERSION,
+                     occlusion_threshold=self._threshold, **parameters(),
+                     trigger_contact=evidence.fast_contact_time_s is not None,
+                     next_entry_s=evidence.next_entry_s,
+                     initial_overlaps=[asdict(x) for x in evidence.initial_overlaps],
+                     trigger_visibility=evidence.visibility_triggered)
         if self._mode == 'A':
             if input_audit:
                 trace['input_ablation'] = self._backend.ablate_slow_inputs(ready, lambda: pair[2:])
@@ -189,11 +274,22 @@ class StudyPolicy:
             status = 'geometry_changed' if decision.selection.candidate_id != lead else 'geometry_unchanged'
             return LiveFrameDecision(plan, decision, status), fast
 
-        trace['trigger'] = 'not_triggered'
-        if not evidence.triggered or lead is None:
+        stamp = FrameStamp(trace['session'], trace['frame'], current.ref_time_us)
+        guided = route_intent is not None
+        preview = self._preview(ready, lead, guided)
+        self._schedule, check = self._schedule.observe(stamp, evidence, preview)
+        trace.update(visibility_remaining_us=check.remaining_us, trigger_reason=check.reason,
+                     trigger='not_triggered', fast_preview=preview)
+        if check.repeat:
+            trace['trigger'] = 'overlap_cooldown'
+            return fast, fast
+        if lead is None or not (check.reason or check.visible_risk):
             return fast, fast
         if sum(a.report.within_limits for a in original.selection.assessments) < 2:
             trace['trigger'] = 'no_competing_paths'
+            return fast, fast
+        if not check.reason:
+            trace['trigger'] = 'visibility_cooldown'
             return fast, fast
         was_busy = self._flight is not None and not self._flight.done()
         self._drain_completion_trace()
@@ -207,9 +303,10 @@ class StudyPolicy:
             return fast, fast
         request = SlowRequest(f'{plan.plan_id}-study', plan, started, expires, plan.t_ref_s, TIMED_MODEL_VERSION)
         flight = self._pool.submit(_inspect,self._backend,ready,pair[2:],request,self._mode)
+        self._schedule = self._schedule.submitted(check)
         flight.request_id = request.request_id
         self._flight = flight
-        review = _Review(ready,fast,request,flight)
+        review = _Review(ready,fast,request,flight,stamp,guided)
         trace.update(trigger='launched', slow_request_id=request.request_id,
                      slow_submitted_s=started, slow_deadline_s=expires)
         if continuous:
@@ -256,8 +353,20 @@ class StudyPolicy:
             return replace(fast,worker_status='slow_plan_mismatch')
         if monotonic() >= expires or (self._mode == 'D' and audit is None):
             return replace(fast,worker_status='slow_reply_expired')
+        # Use the same raw proposal in C and D; geometry may reject it only in D.
+        proposed = self._preview(ready, advice.proposed, review.guided)
+        requested_brake = proposed is not None and proposed[2] > 0
+        if monotonic() >= expires:
+            return replace(fast,worker_status='slow_reply_expired')
         if self._mode == 'D':
             trace['safety_veto'] = audit.disposition
+            trace['all_paths_blocked'] = bool(audit.blocking_witnesses)
+            trace['veto_read_s'] = monotonic()
+            trace['veto_alternatives'] = [
+                {'candidate_id': item.candidate_id, 'verdict': item.verdict,
+                 'comparisons': [asdict(pair) for pair in item.pairs]}
+                for item in audit.ranked_alternatives
+            ]
             result = audit.result
         else:
             result = advice.unguarded()
@@ -268,6 +377,9 @@ class StudyPolicy:
             return replace(fast,worker_status='slow_reply_expired')
         decision = self._arbiter.decide(plan, ready.motion, now_monotonic_s=now, now_sim_s=plan.t_ref_s,
                                         request=request, result=result, received_at_monotonic_s=finished)
+        self._schedule = self._schedule.answered(review.stamp, requested_brake,
+                                                no_proposal=bool(advice.eligible) and advice.proposed is None)
+        trace['proposed_brake'] = requested_brake
         changed = decision.selection.candidate_id != lead
         return LiveFrameDecision(plan, decision if changed else original,
                                  'slow_changed' if changed else 'slow_kept_fast')

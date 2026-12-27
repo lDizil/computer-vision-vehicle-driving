@@ -121,12 +121,62 @@ class PlanarNavTests(unittest.TestCase):
     def test_small_negative_stationary_readings_cannot_permanently_lose_navigation(self):
         estimator = self.producer()
         for i in range(10):
-            value = -.0034 if i % 2 else 0.
+            value = -.0056 if i % 2 else 0.
             result = self.step(estimator, i, speed=value, heading=pi/2.)
             self.assertEqual(result.reason, 'warming_up' if i == 0 else 'ready')
             if i:
                 self.assertEqual(result.fix.motion_ue[:3], (0., 0., 0.))
-        self.assertEqual(self.step(estimator, 10, speed=-.006).reason, 'invalid_sensor')
+        self.assertEqual(self.step(estimator, 10, speed=-.011).reason, 'invalid_sensor')
+
+    def test_opt_in_motion_filter_rejects_a_transient_but_keeps_acceleration(self):
+        estimator = PlanarNavFixProducer(session='filtered', rear_axle_in_actor_ue_m=AXLE,
+                                        planar_verified=True, filter_ax=True)
+        for i,speed in enumerate((0.,0.,0.,0.,0.,.4,.4,.45,.50,.55,.60)):
+            result = self.step(estimator,i,speed=speed,heading=pi/2.)
+            if i == 5:
+                self.assertEqual(result.fix.motion_ue[0],.4)
+                self.assertAlmostEqual(result.fix.motion_ue[2],0.)
+            if i == 10:
+                self.assertAlmostEqual(result.fix.motion_ue[2],1.)
+        self.assertEqual(self.step(estimator,11,speed=10.).reason,'outside_planar_motion_profile')
+
+    def test_impact_never_publishes_reverse_motion_or_reuses_the_impulse(self):
+        nav = PlanarNavFixProducer(session='impact', rear_axle_in_actor_ue_m=AXLE,
+                                   planar_verified=True, filter_ax=True, protect_rollback=True)
+        self.step(nav, 0, speed=3.58)
+        for i, speed in enumerate((-.474, -.4, -.1, -.02, 0., -.023, 0.), 1):
+            sample = self.step(nav, i, speed=speed)
+            self.assertEqual(sample.reason, 'rollback_protective' if speed < 0. else 'motion_protective')
+            self.assertIsNone(sample.fix)
+        self.assertEqual(self.step(nav, 8, speed=0.).fix.motion_ue[:3], (0., 0., 0.))
+        self.assertEqual(self.step(nav, 9, speed=10.).reason, 'motion_protective')
+
+    def test_abrupt_deceleration_without_reversal_holds_brake_for_recovery(self):
+        nav = PlanarNavFixProducer(session='decel', rear_axle_in_actor_ue_m=AXLE,
+                                   planar_verified=True, filter_ax=True, protect_rollback=True)
+        self.step(nav, 0, speed=1.6014)
+        for i, velocity in enumerate((.3417, .31), 1):
+            sample = self.step(nav, i, speed=velocity)
+            self.assertEqual((sample.reason, sample.fix), ('motion_protective', None))
+        self.assertAlmostEqual(self.step(nav, 3, speed=.31).fix.motion_ue[2], 0.)
+
+    def test_reverse_at_start_does_not_hide_corrupt_measurements(self):
+        nav = PlanarNavFixProducer(session='reverse', rear_axle_in_actor_ue_m=AXLE,
+                                   planar_verified=True, protect_rollback=True)
+        self.assertEqual(self.step(nav, 0, speed=-.15).reason, 'rollback_protective')
+        self.assertEqual(self.step(nav, 1, speed=-66.).reason, 'invalid_sensor')
+        self.assertEqual(self.step(nav, 2, speed=-.1, position=geo(20.)).reason, 'gnss_outlier')
+        self.assertEqual(self.step(nav, 3, speed=0.).reason, 'motion_protective')
+        self.assertEqual(self.step(nav, 4, speed=0.).reason, 'motion_protective')
+        self.assertEqual(self.step(nav, 5, speed=0.).reason, 'ready')
+
+    def test_stopped_sensor_does_not_replay_stale_braking_acceleration(self):
+        estimator = PlanarNavFixProducer(session='stopped', rear_axle_in_actor_ue_m=AXLE,
+                                        planar_verified=True, filter_ax=True)
+        for i,speed in enumerate((1.,.8,.6,.4,.2,.0048,0.,0.)):
+            fix = self.step(estimator,i,speed=speed,heading=pi/2.).fix
+            if i>=6:
+                self.assertEqual(fix.motion_ue[2],0.)
 
     def test_outlier_does_not_replace_pose_and_long_gap_is_not_rebased(self):
         estimator = self.producer()

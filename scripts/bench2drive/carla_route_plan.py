@@ -7,8 +7,20 @@ from numbers import Real
 from carla_wire import RouteIntent
 
 
+def calibrated_route_pace(max_speed_mps):
+    # Leave headroom for the last measured Fast step without asking the
+    # controller to translate above its calibrated velocity range.
+    if max_speed_mps < 1.05:
+        raise ValueError('Measured steering range does not cover minimum route pace')
+    return max(.7, min(6., max_speed_mps-.35))
+
+
 class GpsRoutePlan:
-    def __init__(self, gps_plan):
+    def __init__(self, gps_plan, *, max_pace_mps=6.):
+        if (isinstance(max_pace_mps, bool) or not isinstance(max_pace_mps, Real)
+                or not isfinite(max_pace_mps) or not .7 <= max_pace_mps <= 6.):
+            raise ValueError('Invalid calibrated route pace ceiling')
+        self._max_pace_mps = float(max_pace_mps)
         if not isinstance(gps_plan, (list, tuple)) or not 2 <= len(gps_plan) <= 25_000:
             raise ValueError('Expected the evaluator dense GPS route')
         self._gps = []
@@ -51,7 +63,7 @@ class GpsRoutePlan:
         c, s = cos(radians(heading)), sin(radians(heading))
         # Preview farther than the steering point so Fast can start reducing
         # speed before the current heading is already incompatible with a turn.
-        paces = [6.]
+        paces = [self._max_pace_mps]
         for ahead in (0.,2.,4.,6.,8.,12.,16.):
             at = self._progress + ahead
             if at + 3. > self._distance[-1]:
