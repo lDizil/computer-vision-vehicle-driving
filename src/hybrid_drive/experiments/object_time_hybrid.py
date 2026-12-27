@@ -26,7 +26,7 @@ from hybrid_drive.safety.arbiter import SafetyArbiter
 from hybrid_drive.safety.kinematics import check_kinematics
 from hybrid_drive.safety.physical_track_agreement import TrackAgreement, match_observed_tracks
 from hybrid_drive.safety.timed_contact import TimedContacts, measure_timed_contacts
-from hybrid_drive.safety.timed_veto import TimedVetoAudit, ground_timed_alternatives
+from hybrid_drive.safety.timed_veto import TimedVetoAudit, ground_timed_alternatives, guard_dense_switch
 
 
 TIMED_MODEL_VERSION = 'two-visual-contexts-timed-v3'
@@ -79,11 +79,18 @@ class _ScoredObservation:
     sources: dict
     independent_actors: tuple
     independent_rejections: dict | None
+    dense_diagnostics: tuple | None = None
+    fast_actors: tuple = ()
 
     def ground(self,request,eligible,offered):
-        return ground_timed_alternatives(request,eligible,offered,self.shared,self.independent,self.visible,self.road_edges,
+        audit = ground_timed_alternatives(request,eligible,offered,self.shared,self.independent,self.visible,self.road_edges,
                                          agreement=self.agreement,unlocalized_shared=self.unlocalized_shared,
                                          unlocalized_independent=self.unlocalized_independent)
+        # Dense geometry may reject a nomination, never create one or change Slow inputs.
+        if self.dense_diagnostics is None or audit.disposition != 'applied':
+            return audit
+        return guard_dense_switch(request, audit, self.dense_diagnostics, self.fast_actors,
+                                  self.independent_actors, self.unlocalized_shared, self.unlocalized_independent)
 
 
 @dataclass(frozen=True)
@@ -212,7 +219,7 @@ class ObjectTimeHybrid:
         e = self._observe_prepared(ready,independent_pair,prelabel_observer=prelabel_observer)
         decisions = compare_timed_paths(ready.plan,ready.motion,e.shared_evidence,e.independent_margins,e.shared,e.independent,
                                         e.visible,e.road_edges,agreement=e.agreement,unlocalized_shared=e.unlocalized_shared,
-                                        unlocalized_independent=e.unlocalized_independent)
+                                        unlocalized_independent=e.unlocalized_independent, observation=e)
         return ObjectTimeComparison(ready.plan,ready.forecast.scene,ready.motion,decisions,e.sources)
 
     def inspect(self,prepared: PreparedObjectTime, independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]],
@@ -340,7 +347,8 @@ class ObjectTimeHybrid:
         if prelabel_observer is not None:
             sources['prelabel_observation']=flag
         return _ScoredObservation(evidence,alternate,shared,independent,visible,roads,agreement,
-                                  frozenset(unsure_shared),frozenset(unsure_peer),sources,tuple(actors),observer.get('rejections'))
+                                  frozenset(unsure_shared),frozenset(unsure_peer),sources,tuple(actors),observer.get('rejections'),
+                                  output.base.diagnostics,tuple(output.scene.boxes))
 
     def _scores(self, features, scene, paths, *, cameras=None):
         logits, = self.risk([RiskRequest(features,scene,paths,camera_directions=cameras)],self.language)
@@ -361,7 +369,8 @@ def _ordered_plan(scene: FastScene, order: tuple[str, ...]) -> CandidateSet:
 
 
 def compare_timed_paths(plan, motion, shared_evidence, independent_margins, shared, independent, visual, road_edges, *,
-                        agreement=None,unlocalized_shared=frozenset(),unlocalized_independent=frozenset()):
+                        agreement=None,unlocalized_shared=frozenset(),unlocalized_independent=frozenset(),
+                        observation=None):
     original = replay_plan(plan,motion,shared_evidence)
     ineligible = set(original['kinematic_rejections'])
     eligible = tuple(c.candidate_id for c in plan.candidates if c.candidate_id not in ineligible)
@@ -371,8 +380,11 @@ def compare_timed_paths(plan, motion, shared_evidence, independent_margins, shar
     unguarded = replay_plan(plan,motion,relative)['arms']['slow_unchecked']
 
     request = SlowRequest(f'{plan.plan_id}-timed',plan,0.,2.,plan.t_ref_s,TIMED_MODEL_VERSION)
-    audit = ground_timed_alternatives(request,eligible,offered,shared,independent,visual,road_edges,agreement=agreement,
-                                   unlocalized_shared=unlocalized_shared,unlocalized_independent=unlocalized_independent)
+    if observation is None:
+        audit = ground_timed_alternatives(request,eligible,offered,shared,independent,visual,road_edges,agreement=agreement,
+                                         unlocalized_shared=unlocalized_shared,unlocalized_independent=unlocalized_independent)
+    else:
+        audit = observation.ground(request,eligible,offered)
     applied = SafetyArbiter(_LIMITS,_BRAKING).decide(plan,motion,now_monotonic_s=1.,now_sim_s=plan.t_ref_s,
                                            request=request,result=audit.result,received_at_monotonic_s=1.)
     grounded = _decision(applied)

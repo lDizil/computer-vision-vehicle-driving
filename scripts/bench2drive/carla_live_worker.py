@@ -12,7 +12,7 @@ from re import fullmatch
 import sys
 from time import monotonic, sleep
 
-from carla_wire import LOCAL_CAMERA_PROFILES, OVERLAP_LAB_PROFILES, RawObservation, ReviewPoll, lease_reply, read_observation, read_study_request, stop_reply, write_reply
+from carla_wire import MAX_STUDY_WAIT_S, LOCAL_CAMERA_PROFILES, OVERLAP_LAB_PROFILES, RawObservation, ReviewPoll, lease_reply, read_observation, read_study_request, stop_reply, write_reply
 
 
 _IDENTIFIER = r'[A-Za-z_][A-Za-z0-9_]*'
@@ -63,9 +63,10 @@ class BenchFrameWorker:
                  paused_simulator=False, steering_profile=None, slow_mode='timed',
                  camera_profile='stock', stereo_restart=False, surface_lab_delivery_lag_s=0.,
                  limit_slow_forward_effort=False, study_mode=None, study_audit_frame=None,
-                 study_capture_bank=False, study_review_poll=False):
+                 study_capture_bank=False, study_review_poll=False, longitudinal_profile=None,
+                 clear_history_on_gap=False, study_threshold=.35):
         from carla_adapter import SensorHistory
-        from carla_steering import SimulatorSteeringProfile
+        from carla_steering import SimulatorLongitudinalProfile, SimulatorSteeringProfile
         from hybrid_drive.experiments.hybrid_replay import _BRAKING, _LIMITS
         from hybrid_drive.experiments.live_forward_session import LiveForwardSession
         from hybrid_drive.experiments.live_timed_session import LiveObjectTimeSession
@@ -76,11 +77,15 @@ class BenchFrameWorker:
             raise TypeError('Expected the trusted controller kinematic limits')
         if steering_profile is not None and not isinstance(steering_profile,SimulatorSteeringProfile):
             raise TypeError('Steering requires an explicit calibrated simulator profile')
+        if longitudinal_profile is not None and not isinstance(longitudinal_profile,SimulatorLongitudinalProfile):
+            raise TypeError('Longitudinal control requires an explicit measured simulator profile')
+        self._longitudinal = longitudinal_profile
         self._reply_budget = _seconds(reply_budget_s,'reply budget',_MAX_LOCAL_FRAME_S)
         self._slow_budget = _seconds(slow_budget_s,'Slow budget',_MAX_LOCAL_FRAME_S)
         if min(self._reply_budget,self._slow_budget)<=0.:
             raise ValueError('Frame and Slow budgets must be positive')
-        self._wait = _seconds(same_frame_wait_s,'same-frame wait',_MAX_PAUSED_WAIT_S)
+        wait_limit = MAX_STUDY_WAIT_S if study_mode in _STUDY_MODES else _MAX_PAUSED_WAIT_S
+        self._wait = _seconds(same_frame_wait_s,'same-frame wait',wait_limit)
         if type(paused_simulator) is not bool or (self._wait and not paused_simulator):
             raise ValueError('Waiting for Slow requires explicitly paused simulator time')
         if self._wait>min(self._reply_budget,self._slow_budget):
@@ -110,7 +115,8 @@ class BenchFrameWorker:
         self._limit_slow_effort = limit_slow_forward_effort
         self._mode, self._backend = slow_mode, _object_time(backend)
         self._history = SensorHistory(session=session,rear_axle_in_actor_ue_m=rear_axle_in_actor_ue_m,
-                                      pinhole_verified=pinhole_verified,camera_profile=camera_profile)
+                                      pinhole_verified=pinhole_verified,camera_profile=camera_profile,
+                                      clear_on_gap=clear_history_on_gap)
         self._arbiter = SafetyArbiter(_LIMITS,_BRAKING)
         self._study = study_mode
         if (type(study_capture_bank) is not bool or type(study_review_poll) is not bool
@@ -127,7 +133,9 @@ class BenchFrameWorker:
         if study_mode is not None:
             from study.policy import StudyPolicy
 
-            self._session = StudyPolicy(self._backend,study_mode,self._slow_budget)
+            self._session = StudyPolicy(self._backend, study_mode, self._slow_budget,
+                                        steering_profile=self._steering, longitudinal_profile=self._longitudinal,
+                                        occlusion_threshold=study_threshold)
         elif slow_mode=='timed':
             self._session = LiveObjectTimeSession(self._backend,slow_budget_s=self._slow_budget,clock=monotonic,
                                                    stereo_restart=stereo_restart)
@@ -220,13 +228,21 @@ class BenchFrameWorker:
             else:
                 reply=translate(selected)
                 used=selected.arbitration.slow
-                if ((self._study is not None and selected is not fast) or
+                study_change = (self._study is not None and fast is not None and fast.arbitration is not None
+                                and selected.arbitration.selection.candidate_id is not None
+                                and selected.arbitration.selection.candidate_id != fast.arbitration.selection.candidate_id)
+                if (study_change or
                     (self._mode in ('forward-zone',*_SHADOW_MODES) and used.used)) and reply.status in ('controller_scope','inadmissible'):
                     # The verified candidate can still be outside this controller's scope.
                     # Never turn a hypothesis into an unrequested full-brake command.
-                    summary['retired_slow'] = ('study_nomination_untranslatable' if self._study is not None else
-                                                'zone_nomination_untranslatable' if self._mode=='forward-zone'
-                                                else 'shadow_nomination_untranslatable')
+                    if self._study == 'B':
+                        summary['retired_geometry'] = 'study_nomination_untranslatable'
+                    else:
+                        summary['retired_slow'] = ('study_nomination_untranslatable' if self._study is not None else
+                                                   'zone_nomination_untranslatable' if self._mode=='forward-zone'
+                                                   else 'shadow_nomination_untranslatable')
+                    summary['retired_candidate_id'] = selected.arbitration.selection.candidate_id
+                    summary['retired_control_status'] = reply.status
                     selected=fast
                     reply=translate(selected)
                     used=selected.arbitration.slow
@@ -248,6 +264,9 @@ class BenchFrameWorker:
                     if fast is None or fast.arbitration is None:
                         return stop('no_decision')
                     fallback=translate(fast)
+                    if self._study in ('C','D'):
+                        summary['fast_fallback_control'] = fallback.control
+                        summary['fast_fallback_status'] = fallback.status
                     fallback_id=fast.arbitration.selection.candidate_id if fallback.status=='candidate' else None
                     fallback_slow=fast.arbitration.slow.disposition.value
                 if monotonic()>=expires:
@@ -283,7 +302,7 @@ class BenchFrameWorker:
 
         return translate_control(current,choice.plan,BoundDecision.for_frame(current,choice.arbitration),
                                  opened_s=opened,now_s=monotonic(),deadline_s=deadline,limits=self._limits,
-                                 steering_profile=self._steering,
+                                 steering_profile=self._steering,longitudinal_profile=self._longitudinal,
                                  allow_calibrated_zero_speed=self._study is not None and route_guided)
 
     def poll(self, poll):
@@ -473,11 +492,17 @@ def main(argv=None):
     parser.add_argument('--trace-frames',action='store_true')
     parser.add_argument('--study-mode',choices=_STUDY_MODES)
     parser.add_argument('--study-seed',type=int,default=0)
+    parser.add_argument('--study-threshold',type=float,choices=(.25,.35),default=.35)
     parser.add_argument('--study-audit-frame',type=int)
     parser.add_argument('--study-capture-bank',action='store_true')
     parser.add_argument('--study-review-poll',action='store_true')
     parser.add_argument('--steering-calibration',nargs=4,type=float,metavar=('WHEELBASE_M','MAX_RAD','MIN_MPS','MAX_MPS'))
+    parser.add_argument('--steering-max-command', type=float)
+    parser.add_argument('--longitudinal-calibration', type=json.loads)
+    parser.add_argument('--clear-history-on-gap', action='store_true')
     args = parser.parse_args(argv)
+    if args.steering_max_command is not None and args.steering_calibration is None:
+        parser.error('A steering command limit requires a measured steering profile')
     if not 0 <= args.study_seed <= 2**32-1:
         parser.error('Invalid study seed')
     with _wire_stdout() as sink:
@@ -491,10 +516,14 @@ def main(argv=None):
             np.random.seed(args.study_seed)
             torch.manual_seed(args.study_seed)
             print('MV_STUDY_SEED '+str(args.study_seed),file=sys.stderr,flush=True)
-        from carla_steering import SimulatorSteeringProfile
+        from carla_steering import SimulatorLongitudinalProfile, SimulatorSteeringProfile
         from hybrid_drive.safety.kinematics import KinematicLimits
 
-        steering = SimulatorSteeringProfile(*args.steering_calibration) if args.steering_calibration else None
+        steering = SimulatorSteeringProfile(*args.steering_calibration,
+            max_command=1. if args.steering_max_command is None else args.steering_max_command
+        ) if args.steering_calibration else None
+        longitudinal = (SimulatorLongitudinalProfile(**args.longitudinal_calibration)
+                        if args.longitudinal_calibration is not None else None)
         # This is the CLI controller envelope, rechecked after the model's
         # own arbiter. The caller-configurable Python API receives explicit limits.
         limits = KinematicLimits(.5,20.,8.,20.)
@@ -507,7 +536,8 @@ def main(argv=None):
                 surface_lab_delivery_lag_s=args.surface_lab_delivery_lag_s,
                 limit_slow_forward_effort=args.limit_slow_forward_effort,study_mode=args.study_mode,
                 study_audit_frame=args.study_audit_frame,study_capture_bank=args.study_capture_bank,
-                study_review_poll=args.study_review_poll) as worker:
+                study_review_poll=args.study_review_poll,longitudinal_profile=longitudinal,
+                clear_history_on_gap=args.clear_history_on_gap,study_threshold=args.study_threshold) as worker:
             worker._loaded_model_receipt()
             serve(sys.stdin.buffer,sink,worker,trace_frames=args.trace_frames)
 

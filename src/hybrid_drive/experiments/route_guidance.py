@@ -77,5 +77,5 @@ def _priority(candidate, row, pace, curvature):
     poses = candidate.trajectory.poses
     approximate_speed = hypot(*(poses[-1, :2] - poses[-2, :2])) / candidate.trajectory.interval_s
     straight_moving_in_turn = abs(curvature) >= _MIN_TURN_CURVATURE and not candidate.candidate_id.startswith('turn-')
-    return (t is not None, row.overlap_sample_count, 0. if t is None else -t,
+    return (t is not None, row.initial_front_priority, row.overlap_sample_count, 0. if t is None else -t,
             straight_moving_in_turn, abs(approximate_speed - pace))

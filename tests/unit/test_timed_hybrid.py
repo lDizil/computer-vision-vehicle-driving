@@ -10,7 +10,7 @@ from hybrid_drive.contracts.sensors import CameraSnapshot, SURROUND_ORDER, Surro
 from hybrid_drive.contracts.slow import RiskStatus, SlowRequest
 from hybrid_drive.contracts.trajectory import Pose2D, Trajectory
 from hybrid_drive.experiments.hybrid_replay import CandidateEvidence
-from hybrid_drive.experiments.object_time_hybrid import compare_timed_paths
+from hybrid_drive.experiments.object_time_hybrid import _ScoredObservation, compare_timed_paths
 from hybrid_drive.fast.forecast_proposals import ForecastObject
 from hybrid_drive.geometry.camera import CameraCalibration
 from hybrid_drive.safety.physical_track_agreement import match_observed_tracks
@@ -220,6 +220,13 @@ def test_single_context_can_offer_an_alternative_but_cannot_apply_it_alone():
     described=compare_timed_paths(plan,motion,base,peer_scores,no_actors,peer,frozenset({'visible-car'}),frozenset())
     assert described['arms']['dual_slow_unchecked']['selected_id']=='maintain'
     assert described['arms']['timed_hybrid']['selected_id']=='brake'
+    visible = frozenset({'visible-car'})
+    observation = _ScoredObservation(base, peer_scores, no_actors, peer, visible, frozenset(),
+                                     None, frozenset(), frozenset(), {}, (), None)
+    prepared = compare_timed_paths(plan, motion, base, peer_scores, no_actors, peer, visible, frozenset(),
+                                   observation=observation)
+    assert prepared['audited_order'] == described['audited_order']
+    assert prepared['arms']['timed_hybrid']['selected_id'] == 'brake'
     withheld=compare_timed_paths(plan,motion,base,peer_scores,no_actors,no_actors,frozenset(),frozenset())
     assert withheld['arms']['timed_hybrid']['selected_id']=='maintain'
 

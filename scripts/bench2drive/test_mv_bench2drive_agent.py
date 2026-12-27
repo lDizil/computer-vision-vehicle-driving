@@ -195,6 +195,45 @@ class SensorControlTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'episode has ended'):
                     loop.step(bundle(23,.20),23,.20)
 
+    def test_rollback_replaces_latched_command_with_braking_and_is_not_sent(self):
+        loop, supervisor = self.make_loop(observation_stride_ticks=10)
+        loop.navigation = PlanarNavFixProducer(session='rollback-fixture', rear_axle_in_actor_ue_m=_AXLE,
+                                               planar_verified=True, protect_rollback=True)
+        for i, t in ((20,.05),(21,.10)):
+            data = bundle(i,t)
+            data[SPEED] = (i,{'speed':3.58})
+            loop_status = loop.step(data,i,t)[0]
+        self.assertEqual(loop_status,'candidate')
+        bad = bundle(22,.15)
+        bad[SPEED] = (22,{'speed':-.474})
+        self.assertEqual(loop.step(bad,22,.15),('rollback_protective',(0.,0.,1.)))
+        self.assertEqual(len(supervisor.sent),1)
+        renewed = bundle(23,.20)
+        renewed[SPEED] = (23,{'speed':0.})
+        self.assertEqual(loop.step(renewed,23,.20),('motion_protective',(0.,0.,1.)))
+        self.assertEqual(len(supervisor.sent),1)
+        stable = bundle(24,.25)
+        stable[SPEED] = (24,{'speed':0.})
+        self.assertEqual(loop.step(stable,24,.25)[0],'candidate')
+        self.assertEqual(len(supervisor.sent),2)
+
+    def test_rejected_navigation_trace_keeps_inputs_without_sending_a_command(self):
+        loop, supervisor = self.make_loop()
+        from io import StringIO
+
+        trace = StringIO()
+        loop._trace_file = trace
+        loop.step(bundle(20,.05),20,.05)
+        bad = bundle(21,.10)
+        bad[SPEED] = (21, {'speed':-.02})
+        with self.assertRaisesRegex(RuntimeError,'invalid_sensor'):
+            loop.step(bad,21,.10)
+        row = json.loads(trace.getvalue().splitlines()[-1])
+        self.assertEqual(row['navigation_reason'],'invalid_sensor')
+        self.assertEqual(row['navigation_inputs']['signed_speed_mps'],-.02)
+        self.assertEqual(row['command']['kind'],'none')
+        self.assertEqual(supervisor.sent, [])
+
     def test_bad_reply_on_next_sample_does_not_extend_prior_actuation(self):
         loop, supervisor = self.make_loop(observation_stride_ticks=10)
         for i in range(11):
@@ -247,6 +286,41 @@ class SensorControlTest(unittest.TestCase):
                 config.write_text(json.dumps(dict(data,**changed)))
                 with self.assertRaises(ValueError):
                     adapter._load_loop(str(config),'native-config')
+
+    def test_launch_propagates_only_prespecified_study_thresholds(self):
+        import os
+        with TemporaryDirectory() as work:
+            root = Path(work)
+            launcher, manifest, config = (root/name for name in ('native','manifest.json','config.json'))
+            launcher.write_text('#!/bin/sh\nexit 0\n')
+            launcher.chmod(0o700)
+            manifest.write_text('{}')
+            data = dict(project_root=str(_PROJECT), worker_launch={'launcher':str(launcher),'manifest':str(manifest)},
+                        rear_axle_in_actor_ue_m=list(_AXLE), planar_verified=True, pinhole_verified=True,
+                        startup_budget_s=30., frame_budget_s=30., slow_budget_s=26., study_mode='D',
+                        synchronous_wait_verified=True, same_frame_wait_s=24.,
+                        steering_calibration=[2.86,.6,0.,5.], steering_max_command=.6,
+                        longitudinal_calibration=dict(speed_mps=[0.,5.], coast_throttle=[0.,.45], launch_throttle=.6,
+                            max_throttle=.65, max_brake=.18, speed_gain=.45, deadband_mps=.05))
+            for threshold in (.25, .35):
+                folder = root/str(threshold)
+                folder.mkdir()
+                config.write_text(json.dumps(dict(data, occlusion_threshold=threshold)))
+                env = {'MV_STUDY_EPISODE_SEED':'0', 'MV_STUDY_TRACE':str(folder/'trace.jsonl')}
+                with patch.dict(os.environ, env), patch.object(adapter,'FrameSupervisor') as create, \
+                        patch.object(adapter,'GpsRoutePlan'):
+                    loop = adapter._load_loop(str(config),'threshold')
+                    loop.close()
+                    argv = create.call_args[0][0]
+                    self.assertEqual(argv[argv.index('--study-threshold')+1], str(threshold))
+            for wait in (0., 25.):
+                config.write_text(json.dumps(dict(data, same_frame_wait_s=wait)))
+                with self.assertRaisesRegex(ValueError, 'Waiting for current Slow'):
+                    adapter._load_loop(str(config),'threshold')
+            for change in ({'occlusion_threshold':.26}, {'occlusion_threshold':.25,'study_mode':None}):
+                config.write_text(json.dumps(dict(data, **change)))
+                with self.assertRaisesRegex(ValueError, 'study threshold'):
+                    adapter._load_loop(str(config),'threshold')
 
     def test_float32_game_clock_drift_is_accepted_but_a_missing_tick_is_not(self):
         delta = unpack('f',pack('f',.05))[0]

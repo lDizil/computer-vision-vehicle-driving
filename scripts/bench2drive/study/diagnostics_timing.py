@@ -8,7 +8,7 @@ from .diagnostics_io import enum, flag, fraction, integer, label, number, obj, o
 
 _NS_PER_S = 1_000_000_000
 _NS_PER_MS = 1_000_000
-_TRIGGERS = ('disabled', 'not_triggered', 'busy', 'launched', 'unavailable')
+_TRIGGERS = ('disabled', 'not_triggered', 'visibility_cooldown', 'overlap_cooldown', 'busy', 'launched', 'unavailable')
 _SLOW_STATES = ('usable', 'timeout', 'stale', 'rejected', 'error', 'unfinished')
 _ARBITER_STATES = ('applied', 'not_applied', 'vetoed', 'not_evaluated')
 _COMMAND_KINDS = ('new_plan', 'held', 'protective', 'none')
@@ -199,6 +199,8 @@ def summarize_timing(meta, rows):
                     'new_fast_commands_in_wall_main': len(new_plans),
                     'slow_launched_per_input': to_input(trigger['launched']),
                     'slow_busy_per_input': to_input(trigger['busy']),
+                    'slow_overlap_cooldown_per_input': to_input(trigger['overlap_cooldown']),
+                    'slow_visibility_cooldown_per_input': to_input(trigger['visibility_cooldown']),
                     'slow_stale_per_input': to_input(slow_states['stale']),
                     'slow_timeout_per_input': to_input(slow_states['timeout']),
                     'slow_applied_per_input': to_input(arbiter_states['applied']),

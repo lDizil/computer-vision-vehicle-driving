@@ -1,7 +1,7 @@
 """Audit route 3255 after the official evaluator exits; never read the live world.
 
 Run with the smoke run directory containing manifest.json, for instance:
-    PYTHONPATH=scripts/bench2drive python -m study.physics_receipt /results/smoke \
+    PYTHONPATH=src:scripts/bench2drive python -m study.physics_receipt /results/smoke \
         --output /results/official-smoke.json
 
 An incomplete receipt is useful diagnostics, but does not qualify Dev10.
@@ -20,6 +20,7 @@ from struct import Struct, pack, unpack
 
 from carla_wire import CAMERA_NAMES
 from .diagnostics_io import file_sha256, read_json, read_rows, sha256, write_json
+from .matrix import _validate_actuator_profile, _validate_calibration_binding
 from .route_attempts import Route, load_episode
 
 
@@ -444,6 +445,8 @@ def _inspect_attempt(run, mode, qualification, calibration):
             or declared.get('planar_verified') is not True or not declared.get('steering_calibration')
             or declared.get('observation_stride_ticks', 1) != 1):
         raise ValueError(f'{mode}: wrong mode or absent measured steering, optics or navigation profile')
+    _validate_actuator_profile(declared)
+    _validate_calibration_binding(declared, read_json(Path(calibration['path'])))
     _verify_start(folder / 'start.json', folder, mode, qualification, config_path)
     return {**feedback, 'calibration_verified': True, 'calibration_sha256': calibration['sha256'],
             'weights_loaded_verified': _verify_load(loaded, launcher, seeds, qualification),

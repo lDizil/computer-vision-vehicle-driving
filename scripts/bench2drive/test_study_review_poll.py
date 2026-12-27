@@ -191,3 +191,32 @@ def test_full_hybrid_authorizes_a_supported_fresh_slow_nomination():
         assert revised.status=='candidate' and revised.lease.fallback_control==immediate.control
         assert revised.control[2]>immediate.control[2]
         assert w.last_review_trace['safety_veto']=='applied'
+        approved, = w.last_review_trace['veto_alternatives']
+        pair, = approved['comparisons']
+        improvement = pair['independent']['removed'] or pair['independent']['increased_gap']
+        assert improvement['actor_id']=='fast'
+        assert improvement['alternative_gap_m'] > improvement['before_gap_m']
+
+
+def test_smart_trigger_busy_contact_does_not_move_visibility_deadline(monkeypatch):
+    from study import policy
+    model = DelayedStudy()
+    risk = policy.TriggerEvidence(None, 1, 2)
+    evidence = iter((risk, policy.TriggerEvidence(0., 1, 2), risk, risk, risk, risk))
+    monkeypatch.setattr(policy, 'trigger_evidence', lambda *_: next(evidence))
+    with open_worker(model, study_mode='D', study_review_poll=True, slow_budget_s=.8) as w:
+        for i in range(1, 7):
+            w.handle(packet(i))
+        w.handle(packet(11))
+        assert model.entered.wait(.3)
+        try:
+            w.handle(packet(12))
+            assert w.last_frame_trace['trigger'] == 'busy'
+        finally:
+            model.unblock.set()
+        w._session._flight.result(timeout=2.)
+        for i in range(13, 16):
+            w.handle(packet(i))
+            assert w.last_frame_trace['trigger'] == 'visibility_cooldown'
+        w.handle(packet(16))
+        assert w.last_frame_trace['trigger'] == 'launched'

@@ -326,6 +326,77 @@ class EvaluatorEnvironmentTest(unittest.TestCase):
             matrix._evaluator_environment(carla, egg, b2d, {"SCENARIO_RUNNER_ROOT": "/other/scenarios"})
 
 
+class ActuatorProfileTest(unittest.TestCase):
+    def test_study_wait_must_fit_both_budgets_before_launch(self):
+        config = dict(same_frame_wait_s=24., frame_budget_s=30., slow_budget_s=26., synchronous_wait_verified=True)
+        matrix._validate_study_wait(config)
+        for override in (dict(frame_budget_s=20.), dict(slow_budget_s=20.), dict(same_frame_wait_s=25.),
+                         dict(same_frame_wait_s=0.), dict(same_frame_wait_s=True), dict(synchronous_wait_verified=False)):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, 'bounded same-frame wait'):
+                matrix._validate_study_wait(dict(config, **override))
+
+    def test_refuses_diagnostic_or_substituted_calibration(self):
+        config = {"steering_calibration": [2.8,.5,0.,5.], "steering_max_command": .45,
+                  "rear_axle_in_actor_ue_m": [-1.4,0.,.3], "longitudinal_calibration": {"fixture": True}}
+        keys = ("stock_optics_verified", "independent_navigation_verified", "steering_range_reviewed",
+                "longitudinal_range_reviewed", "launch_from_rest_verified", "synchronous_same_frame_wait_verified")
+        reviewed = {**config, "scope": "official_guard_review", "checks": dict.fromkeys(keys, True)}
+        matrix._validate_calibration_binding(config, reviewed)
+        for evidence in (dict(reviewed, scope="diagnostic_only"), dict(reviewed, steering_max_command=.6),
+                         dict(reviewed, checks={})):
+            with self.assertRaisesRegex(ValueError, "must match"):
+                matrix._validate_calibration_binding(config, evidence)
+
+    def test_declared_checks_do_not_substitute_for_measured_files(self):
+        review = {"schema": "mv-smoke-reviewed-calibration-v1", "route_id": "3255", "town": "Town13",
+                  "reviewer": "fixture reviewer"}
+        with self.assertRaisesRegex(ValueError, "requires optical, navigation and closed-loop"):
+            matrix._validate_calibration_measurements(review)
+
+    def test_closed_loop_rejects_repeated_or_missed_cases_even_if_declared_passed(self):
+        thresholds = {"maximum_scored_phase_fallback_rate": .02}
+        protocol = {"sim_dt_s": .05, "repeats": 2, "thresholds": thresholds,
+                    "cases": [{"name": name, "schedule": [{"name": "stop", "ticks": 60}]}
+                              for name in ("speed_ladder", "no_twitch_ramp", "left_1.5mps", "right_1.5mps",
+                                           "left_3.4mps", "right_3.4mps")]}
+        fields = ("rear_axle_in_actor_ue_m", "steering_calibration", "steering_max_command", "longitudinal_calibration")
+        declared = dict.fromkeys(fields)
+        checks = dict.fromkeys(("speed_mae", "fallback_rate", "stop_s", "sensor_speed", "curvature"), True)
+        matrix_path = Path(matrix.__file__).resolve().parents[1]
+        sources = {name: matrix.sha256(matrix_path/f"{name}.py") for name in ("carla_adapter", "carla_steering", "carla_navfix")}
+        case = {"case": "speed_ladder", "repeat": 0, "passed": True, "collisions": [],
+                "scores": [{"stage": "stop", "frames": 60, "checks": checks}]}
+        summary = {"configuration": declared, "filter_ax": True, "passed": True, "failure": None,
+                   "controller": {"code_sha256": sources}, "cases": [case]*12}
+        with self.assertRaisesRegex(ValueError, "missing or failed"):
+            matrix._validate_closed_loop_calibration(summary, protocol, declared)
+
+    def test_model_worker_must_use_the_same_committed_tree(self):
+        from study.native_profile import PINNED_RUNTIME
+        from native_worker_factory import FACTORY_PATH, PACE_PATH, WORKER_PATH
+
+        pins = {name: matrix.sha256(matrix.ROOT/name) for name in (WORKER_PATH, FACTORY_PATH, PACE_PATH, *PINNED_RUNTIME)}
+        revision = 'a'*40
+        profile = {"repository": str(matrix.ROOT), "repository_head": revision, "repository_sources": pins}
+        matrix._validate_model_checkout(profile, revision)
+        for candidate in (dict(profile, repository="/older/checkout"), dict(profile, repository_head='b'*40),
+                          dict(profile, repository_sources={**pins, WORKER_PATH: 'c'*64})):
+            with self.assertRaisesRegex(ValueError, "current study checkout"):
+                matrix._validate_model_checkout(candidate, revision)
+
+    def test_requires_matching_measured_speed_envelopes(self):
+        config = {"steering_calibration": [2.8, .5, 0., 5.], "steering_max_command": .45,
+                  "longitudinal_calibration": {"speed_mps": [0.,5.], "coast_throttle": [0.,.45], "launch_throttle": .5,
+                                               "max_throttle": .65, "max_brake": .18, "speed_gain": .45,
+                                               "deadband_mps": .05}}
+        matrix._validate_actuator_profile(config)
+        for key in ("longitudinal_calibration", "steering_max_command"):
+            with self.assertRaisesRegex(ValueError, "require measured"):
+                matrix._validate_actuator_profile({k: v for k,v in config.items() if k != key})
+        with self.assertRaisesRegex(ValueError, "must cover"):
+            matrix._validate_actuator_profile(dict(config, steering_calibration=[2.8, .5, 0., 6.]))
+
+
 class InventoryTest(unittest.TestCase):
     def test_exact_frozen_dev10_overlap_and_independent_totals(self):
         data = matrix._json(Path(matrix.__file__).with_name("route_inventory.json"))

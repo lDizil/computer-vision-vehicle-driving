@@ -59,6 +59,8 @@ class TimingTest(unittest.TestCase):
         rows[3]['trigger'] = 'busy'
         _launch(rows[12], duration_ms=None, status='timeout', verdict='not_evaluated')
         rows[13]['trigger'] = 'busy'
+        rows[5]['trigger'] = 'visibility_cooldown'
+        rows[6]['trigger'] = 'overlap_cooldown'
         report = timing_comparison(fast, hybrid)
         self.assertTrue(report['qualifying_comparison'])
         self.assertEqual(report['criteria']['slow_latency_p95']['observed'], 70.)
@@ -67,6 +69,8 @@ class TimingTest(unittest.TestCase):
         metrics = report['arms'][1]['metrics']
         self.assertEqual(metrics['slow_usable_within_300ms_per_launch']['fraction'], .5)
         self.assertEqual(metrics['slow_busy_per_input']['fraction'], 2 / 18)
+        self.assertEqual(metrics['slow_visibility_cooldown_per_input']['fraction'], 1 / 18)
+        self.assertEqual(metrics['slow_overlap_cooldown_per_input']['fraction'], 1 / 18)
         self.assertEqual(metrics['slow_timeout_per_launch']['denominator'], 2)
         self.assertEqual(metrics['new_fast_interval_ms']['samples'], 8)
 

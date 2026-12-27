@@ -10,6 +10,11 @@ from struct import Struct
 from typing import Optional, Tuple
 
 
+MAX_STUDY_WAIT_S = 24.
+LONGITUDINAL_PROFILE_FIELDS = frozenset((
+    'speed_mps','coast_throttle','launch_throttle','max_throttle','max_brake','speed_gain','deadband_mps',
+))
+
 CAMERA_NAMES = ("CAM_F0", "CAM_L0", "CAM_R0", "CAM_L2", "CAM_R2", "CAM_B0")
 WIDTH, HEIGHT = 1600, 900
 CAMERA_SHAPE = (HEIGHT, WIDTH, 4)

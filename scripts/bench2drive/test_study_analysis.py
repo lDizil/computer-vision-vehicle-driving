@@ -277,6 +277,50 @@ class AnalysisPipelineTest(unittest.TestCase):
         self.assertEqual(counts["veto_geometry_nominations"], 1)
         self.assertEqual(counts["new_plan_ticks_different_from_fast"], 1)
 
+    def test_veto_comparison_rejects_mixed_mask_versions_or_thresholds_before_divergence(self):
+        c = write_attempt(self.run_dir, 1, "C")
+        d = write_attempt(self.run_dir, 1, "D")
+        write_trace(c, 100, "C", .2, slow=True)
+        write_trace(d, 300, "D", .2, slow=True)
+        for folder, threshold in ((d, 0.35), (c, 0.25), (c, 0.35)):
+            log = folder / "worker.log"
+            updated = []
+            for line in log.read_text().splitlines():
+                if line.startswith("MV_FRAME_TRACE "):
+                    row = json.loads(line.removeprefix("MV_FRAME_TRACE "))
+                    row.update(corridor_version="swept-positive-area-v1", occlusion_threshold=threshold)
+                    line = "MV_FRAME_TRACE " + json.dumps(row)
+                updated.append(line)
+            log.write_text("\n".join(updated))
+            result = compare_traces(read_trace(c), read_trace(d), compare_slow=True)
+            if folder == c and threshold == 0.35:
+                self.assertEqual(result["prefix_status"], "verified")
+            else:
+                self.assertIn("slow_trigger_protocol_differs", result["prefix_status"])
+
+    def test_same_slow_decisions_do_not_hide_different_request_intervals(self):
+        c = write_attempt(self.run_dir, 1, "C")
+        d = write_attempt(self.run_dir, 1, "D")
+        for path, mode, interval in ((c, "C", 250000), (d, "D", 500000)):
+            write_trace(path, 100, mode, .1, slow=True)
+            log = path / "worker.log"
+            log.write_text(log.read_text().replace('"trigger": "launched"',
+                f'"trigger": "visibility_cooldown", "visibility_repeat_us": {interval}'))
+        self.assertEqual(read_trace(c).counts()["slow_visibility_cooldown_ticks"], 1)
+        result = compare_traces(read_trace(c), read_trace(d), compare_slow=True)
+        self.assertIn("slow_trigger_protocol_differs", result["prefix_status"])
+
+    def test_veto_comparison_checks_adaptive_policy_before_first_command_difference(self):
+        c = write_attempt(self.run_dir, 1, "C")
+        d = write_attempt(self.run_dir, 1, "D")
+        for path, mode, rise in ((c, "C", 20), (d, "D", 21)):
+            write_trace(path, 100, mode, .1, slow=True)
+            log = path / "worker.log"
+            log.write_text(log.read_text().replace('"trigger": "launched"',
+                f'"trigger": "launched", "visibility_rise_pp": {rise}'))
+        result = compare_traces(read_trace(c), read_trace(d), compare_slow=True)
+        self.assertIn("slow_trigger_protocol_differs", result["prefix_status"])
+
     def test_safety_veto_pair_flags_predivergence_slow_input_or_nomination_mismatch(self):
         c = write_attempt(self.run_dir, 1, "C")
         d = write_attempt(self.run_dir, 1, "D")

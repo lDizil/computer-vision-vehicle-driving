@@ -18,7 +18,7 @@ _CONTACT = "independent_conflict_contact"
 _SUCCESS = "independent_success"
 _FRAME_COUNTS = (
     "transport_error_ticks", "worker_joined_ticks", "slow_launch_ticks", "slow_busy_ticks",
-    "slow_wait_or_reply_expired_ticks", "slow_intervention_returned_ticks", "slow_callbacks_ambiguous_fallback",
+    "slow_same_control_ticks", "slow_overlap_cooldown_ticks", "slow_visibility_cooldown_ticks", "slow_wait_or_reply_expired_ticks", "slow_intervention_returned_ticks", "slow_callbacks_ambiguous_fallback",
     "slow_launches_without_confirmed_intervention", "veto_geometry_nominations", "veto_rejected_ticks",
 )
 _EPISODE_COLUMNS = (
@@ -252,6 +252,8 @@ def _by_mode(episodes, rows, scopes, modes, seeds):
                 for metric, denominator in (
                     ("slow_launch_ticks", "worker_joined_ticks"),
                     ("slow_busy_ticks", "worker_joined_ticks"),
+                    ("slow_visibility_cooldown_ticks", "worker_joined_ticks"),
+                    ("slow_overlap_cooldown_ticks", "worker_joined_ticks"),
                     ("slow_wait_or_reply_expired_ticks", "slow_launch_ticks"),
                     ("slow_intervention_returned_ticks", "slow_launch_ticks"),
                     ("slow_launches_without_confirmed_intervention", "slow_launch_ticks"),

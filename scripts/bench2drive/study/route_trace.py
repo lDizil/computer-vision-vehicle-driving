@@ -30,6 +30,15 @@ class WorkerFrame:
     predicted_contact_s: float | None
     occluded_cells: int | None
     corridor_cells: int | None
+    corridor_version: str | None = None
+    occlusion_threshold: float | None = None
+    trigger_profile: str | None = None
+    visibility_repeat_us: int | None = None
+    brake_memory_us: int | None = None
+    visibility_rise_pp: int | None = None
+    trigger_reason: str | None = None
+    overlap_repeat_us: int | None = None
+    next_entry_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -61,8 +70,14 @@ class RouteTrace:
         nominations = [worker for worker in launches if worker.veto is not None and worker.proposed is not None]
         slow_suggestions = [frame for frame in planned if frame.worker and frame.worker.study_mode in {"C", "D"}
                             and frame.worker.trigger == "launched" and frame.worker.slow_disposition == "applied"]
-        confirmed = sum(_worker_command_returned(frame) is True for frame in slow_suggestions)
-        ambiguous = sum(_worker_command_returned(frame) is None for frame in slow_suggestions)
+        confirmed = sum(frame.worker.fallback_control is not None and
+                        _worker_command_returned(frame) is True for frame in slow_suggestions)
+        ambiguous = sum(frame.worker.fallback_control is None or
+                        _worker_command_returned(frame) is None for frame in slow_suggestions)
+        unchanged = sum(frame.worker.fallback_control is not None and frame.worker.control is not None
+                        and _carla_control(frame.worker.control) == _carla_control(frame.worker.fallback_control)
+                        and _carla_control(frame.control) == _carla_control(frame.worker.control)
+                        for frame in slow_suggestions)
         return {
             "callback_frames": len(frames),
             "wire_callback_frames": sum(frame.wire is not None for frame in frames),
@@ -79,9 +94,12 @@ class RouteTrace:
             "worker_joined_ticks": len(study),
             "slow_launch_ticks": len(launches) if study else None,
             "slow_busy_ticks": sum(worker.trigger == "busy" for worker in study) if study else None,
+            "slow_overlap_cooldown_ticks": sum(worker.trigger == "overlap_cooldown" for worker in study) if study else None,
+            "slow_visibility_cooldown_ticks": sum(worker.trigger == "visibility_cooldown" for worker in study) if study else None,
             "slow_wait_or_reply_expired_ticks": sum(worker.worker_status in {"slow_wait_expired", "slow_reply_expired"}
                                                     for worker in launches) if study else None,
             "slow_intervention_returned_ticks": confirmed if study else None,
+            "slow_same_control_ticks": unchanged if study else None,
             "slow_callbacks_ambiguous_fallback": ambiguous if study else None,
             "slow_launches_without_confirmed_intervention": len(launches) - confirmed if study else None,
             "veto_geometry_nominations": len(nominations) if study else None,
@@ -171,10 +189,15 @@ def _carla_control(control: tuple[float, ...]) -> tuple[float, ...]:
 
 def _compare_slow(a: WorkerFrame, b: WorkerFrame, counters: dict, errors: set[str], *, diverging: bool) -> None:
     counters["compared_slow_trigger_ticks"] += 1
-    if ((a.predicted_contact_s, a.occluded_cells, a.corridor_cells) !=
-            (b.predicted_contact_s, b.occluded_cells, b.corridor_cells)):
+    if ((a.corridor_version, a.occlusion_threshold, a.trigger_profile, a.visibility_repeat_us,
+         a.brake_memory_us, a.visibility_rise_pp, a.overlap_repeat_us) !=
+            (b.corridor_version, b.occlusion_threshold, b.trigger_profile, b.visibility_repeat_us,
+             b.brake_memory_us, b.visibility_rise_pp, b.overlap_repeat_us)):
+        errors.add("slow_trigger_protocol_differs")
+    if ((a.predicted_contact_s, a.next_entry_s, a.occluded_cells, a.corridor_cells) !=
+            (b.predicted_contact_s, b.next_entry_s, b.occluded_cells, b.corridor_cells)):
         errors.add("slow_trigger_evidence_differs")
-    if a.trigger != b.trigger:
+    if a.trigger != b.trigger or a.trigger_reason != b.trigger_reason:
         errors.add("slow_trigger_disposition_differs")
     if a.proposal_observed and b.proposal_observed:
         counters["compared_slow_proposals"] += 1
@@ -201,6 +224,10 @@ def _read_worker(path: Path) -> dict[tuple[int, str], WorkerFrame]:
             if type(frame) is not int or frame < 0 or source is None or (frame, source) in result:
                 raise ValueError("bad or duplicate worker trace key")
             lease = raw.get("lease") or {}
+            fallback = _control(raw.get("fast_fallback_control"), worker_order=True)
+            leased = _control(lease.get("control"), worker_order=True)
+            if fallback is not None and leased is not None and _carla_control(fallback) != _carla_control(leased):
+                raise ValueError("fallback and lease do not agree")
             result[frame, source] = WorkerFrame(
                 _sha(raw.get("fast_candidates_sha256")),
                 _maybe_id(raw.get("fast_choice_id")),
@@ -208,7 +235,7 @@ def _read_worker(path: Path) -> dict[tuple[int, str], WorkerFrame]:
                 _maybe_id(raw.get("study_mode")),
                 _maybe_id(raw.get("worker_status")),
                 _control(raw.get("control"), worker_order=True),
-                _control(lease.get("control"), worker_order=True),
+                fallback if fallback is not None else leased,
                 _maybe_id(raw.get("trigger")),
                 _maybe_id(raw.get("slow_disposition")),
                 _maybe_id(raw.get("safety_veto")),
@@ -217,6 +244,15 @@ def _read_worker(path: Path) -> dict[tuple[int, str], WorkerFrame]:
                 _maybe_nonnegative(raw.get("fast_contact_time_s")),
                 _maybe_nonnegative(raw.get("occluded_cells")),
                 _maybe_nonnegative(raw.get("corridor_cells")),
+                _maybe_id(raw.get("corridor_version")),
+                _maybe_nonnegative(raw.get("occlusion_threshold")),
+                _maybe_id(raw.get("trigger_profile")),
+                _maybe_nonnegative(raw.get("visibility_repeat_us")),
+                _maybe_nonnegative(raw.get("brake_memory_us")),
+                _maybe_nonnegative(raw.get("visibility_rise_pp")),
+                _maybe_id(raw.get("trigger_reason")),
+                _maybe_nonnegative(raw.get("overlap_repeat_us")),
+                _maybe_nonnegative(raw.get("next_entry_s")),
             )
     return result
 
@@ -241,7 +277,8 @@ def _worker_command_returned(frame: Frame) -> bool | None:
     if worker is None or worker.control is None or frame.control is None:
         return None
     command = _carla_control(worker.control)
-    if worker.fallback_control is not None and _carla_control(worker.fallback_control) == command:
+    if (worker.slow_disposition == 'applied' and worker.fallback_control is not None
+            and _carla_control(worker.fallback_control) == command):
         return None  # A lease and its fallback would send the same CARLA control.
     return _carla_control(frame.control) == command
 

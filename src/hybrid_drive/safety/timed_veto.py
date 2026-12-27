@@ -1,10 +1,10 @@
 """Ground a change of the Fast preference in paired object/time evidence."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from hybrid_drive.contracts.slow import RiskStatus, SlowRequest, SlowResult
 from hybrid_drive.safety.physical_track_agreement import BlockedPathsWitness, TrackAgreement
-from hybrid_drive.safety.timed_contact import ContactContrast, TimedContacts
+from hybrid_drive.safety.timed_contact import ContactContrast, TimedContacts, measure_timed_contacts
 
 
 @dataclass(frozen=True)
@@ -51,7 +51,8 @@ def ground_timed_alternatives(
     if eligible!=plan_order or len(slow_order)!=len(eligible) or set(slow_order)!=set(eligible):
         raise ValueError('Slow must rank exactly the eligible paths of the current plan')
     lead = eligible[0] if eligible else None
-    if not shared.matches(plan) or not independent.matches(plan) or not visual_actor_ids<=set(independent.actor_ids):
+    if (not shared.matches(plan) or not independent.matches(plan) or shared.times_s!=independent.times_s
+            or not visual_actor_ids<=set(independent.actor_ids)):
         return _result(request,lead,'wrong_scene')
     if agreement is not None and (agreement.shared is not shared or agreement.independent is not independent
             or any(pair.independent_actor_id not in visual_actor_ids for pair in agreement.matches)):
@@ -99,6 +100,27 @@ def ground_timed_alternatives(
     return _result(request,lead,'no_grounded_switch',tuple(attempted),initial,unlinked=unlinked)
 
 
+def guard_dense_switch(request, audit, diagnostics, fast_actors, independent_actors,
+                       unlocalized_shared=frozenset(), unlocalized_independent=frozenset()):
+    """Veto an already supported switch when new conflicting evidence occurs between waypoints."""
+    audit.result.validate_for(request)
+    lead, name = audit.fast_id, audit.result.preferred_candidate_id
+    if audit.disposition != 'applied' or not lead or not name:
+        return audit
+    sources = []
+    for actors, unknown in ((fast_actors, unlocalized_shared), (independent_actors, unlocalized_independent)):
+        dense = measure_timed_contacts(request.plan, actors, diagnostics=diagnostics)
+        sources.append(dense.compare(lead, name, frozenset(), unlocalized_at_anchor=unknown))
+    pair = PairAudit(lead, *sources, False)
+    reason = _conflict((pair,))
+    if reason is None:
+        return audit
+    rows = tuple(replace(item, verdict='dense_'+reason, pairs=(pair,), residual_risk=None)
+                 if item.candidate_id==name else item for item in audit.ranked_alternatives)
+    return _result(request, lead, 'no_grounded_switch', rows, audit.common_initial_risk,
+                   common=audit.unavoidable_future_times_s, unlinked=audit.unlinked_common_times_s)
+
+
 def _dominates(a,b):
     # Each source orders contact-sample count first, then signed clearance.
     # Don't trade a worse forecast in one source against the other. The
@@ -106,7 +128,7 @@ def _dominates(a,b):
     return a!=b and a[0]<=b[0] and a[1]<=b[1]
 
 
-def _verdict(pairs: tuple[PairAudit, ...]) -> str:
+def _conflict(pairs: tuple[PairAudit, ...]) -> str | None:
     if any(p.road_conflict for p in pairs):
         return 'fast_road_conflict'
     if any(p.shared.introduced for p in pairs):
@@ -121,6 +143,13 @@ def _verdict(pairs: tuple[PairAudit, ...]) -> str:
         return 'independent_initial_contact_persists'
     if any(p.independent.deepened_contact for p in pairs):
         return 'independent_deeper_contact'
+    return None
+
+
+def _verdict(pairs: tuple[PairAudit, ...]) -> str:
+    reason = _conflict(pairs)
+    if reason:
+        return reason
     if not all(p.independent.supports_switch for p in pairs):
         return 'independent_support_missing'
     return 'supported'

@@ -17,9 +17,9 @@ from srunner.scenariomanager.timer import GameTime
 
 from carla_frame_supervisor import FrameSupervisor
 from carla_navfix import GPS, IMU, SPEED, PlanarNavFixProducer, SENSOR_IDS as NAV_IDS
-from carla_route_plan import GpsRoutePlan
+from carla_route_plan import GpsRoutePlan, calibrated_route_pace
 from carla_wire import (
-    CAMERA_NAMES, CAMERA_PROFILES, OVERLAP_LAB_PROFILES, camera_sensor_specs, pack_sensors, resolve_reply,
+    CAMERA_NAMES, CAMERA_PROFILES, MAX_STUDY_WAIT_S, LONGITUDINAL_PROFILE_FIELDS, OVERLAP_LAB_PROFILES, camera_sensor_specs, pack_sensors, resolve_reply,
     validate_camera_frame,
 )
 
@@ -36,6 +36,7 @@ _DIRECT_WORKER_KEYS = frozenset(('worker_python','factory','factory_import_root'
 _OPTIONAL_KEYS = _DIRECT_WORKER_KEYS | frozenset((
     'worker_launch', 'observation_stride_ticks', 'same_frame_wait_s', 'synchronous_wait_verified',
     'slow_mode', 'camera_profile', 'stereo_restart', 'limit_slow_forward_effort', 'study_mode',
+    'steering_max_command', 'longitudinal_calibration', 'occlusion_threshold',
 ))
 
 
@@ -148,6 +149,17 @@ class SensorControlLoop:
                 validate_camera_frame(camera_data,frame=frame)
                 self._observe(camera_data,nav_data,None,None)
                 return 'nav_warmup', _STOP
+            if sample.reason in ('rollback_protective', 'motion_protective'):
+                self._latched = None
+                validate_camera_frame(camera_data,frame=frame)
+                self._observe(camera_data,nav_data,None,None)
+                if self._receipt is not None:
+                    self._receipt['navigation_reason'] = sample.reason
+                    self._receipt['navigation_inputs'] = _navigation_diagnostics(nav_data)
+                return sample.reason, _STOP
+            if self._trace_file is not None:
+                self._receipt = {'navigation_reason':sample.reason,
+                                 'navigation_inputs':_navigation_diagnostics(nav_data)}
             raise RuntimeError('Navigation refused frame: ' + sample.reason)
 
         intent = self._route.preview(sample.fix, self.navigation.local_waypoint) if self._route is not None else None
@@ -220,6 +232,21 @@ class SensorControlLoop:
                     handle.close()
 
 
+def _navigation_diagnostics(nav_data):
+    def finite(value):
+        return float(value) if _finite_real(value) else None
+
+    def vector(value, width):
+        try:
+            return [finite(value[i]) for i in range(width)] if len(value) == width else None
+        except (TypeError, IndexError, KeyError):
+            return None
+
+    gps, imu, speed = (nav_data[key][1] for key in (GPS, IMU, SPEED))
+    return {'gps':vector(gps,3), 'imu':vector(imu,7),
+            'signed_speed_mps':finite(speed.get('speed')) if type(speed) is dict else None}
+
+
 def _load_loop(config_path, session, gps_plan=None):
     path = Path(config_path)
     if not path.is_absolute():
@@ -232,7 +259,9 @@ def _load_loop(config_path, session, gps_plan=None):
         raise ValueError('Optics must be confirmed before selecting this adapter')
     axle = config['rear_axle_in_actor_ue_m']
     navigation = PlanarNavFixProducer(session=session, rear_axle_in_actor_ue_m=axle,
-                                      planar_verified=config['planar_verified'])
+                                      planar_verified=config['planar_verified'],
+                                      filter_ax='longitudinal_calibration' in config,
+                                      protect_rollback=config.get('study_mode') is not None)
     project = Path(config['project_root'])
     worker = project / 'scripts' / 'bench2drive' / 'carla_live_worker.py'
     if not project.is_absolute() or not worker.is_file():
@@ -250,10 +279,28 @@ def _load_loop(config_path, session, gps_plan=None):
             '--pinhole-verified', '--reply-budget-s', str(frame), '--slow-budget-s', str(slow)]
     if steering is not None:
         args.extend(('--steering-calibration', *map(str, steering)))
+    if 'steering_max_command' in config:
+        max_command = config['steering_max_command']
+        if steering is None or not _finite_real(max_command) or not 0. < max_command <= 1.:
+            raise ValueError('A bounded steering command requires a measured steering profile')
+        args.extend(('--steering-max-command', str(max_command)))
+    if 'longitudinal_calibration' in config:
+        measured = config['longitudinal_calibration']
+        if type(measured) is not dict or set(measured) != LONGITUDINAL_PROFILE_FIELDS:
+            raise ValueError('Expected a bounded longitudinal feedback profile')
+        args.extend(('--longitudinal-calibration', json.dumps(measured, separators=(',',':'), allow_nan=False)))
     same_frame_wait = config.get('same_frame_wait_s', 0.)
     sync = config.get('synchronous_wait_verified', False)
+    study = config.get('study_mode')
+    if 'occlusion_threshold' in config:
+        threshold = config['occlusion_threshold']
+        if study is None or threshold not in (.25, .35):
+            raise ValueError('Expected a prespecified study threshold')
+        args.extend(('--study-threshold', str(threshold)))
+    wait_limit = MAX_STUDY_WAIT_S if study in ('A', 'B', 'C', 'D') else 8.
     if (type(sync) is not bool or not _finite_real(same_frame_wait)
-            or not 0. <= same_frame_wait <= min(8., frame, slow) or (same_frame_wait and not sync)):
+            or not 0. <= same_frame_wait <= min(wait_limit, frame, slow) or (same_frame_wait and not sync)
+            or (study in ('C', 'D') and not same_frame_wait)):
         raise ValueError('Waiting for current Slow requires a verified synchronous tick and bounded wall time')
     stride = config.get('observation_stride_ticks',1)
     if type(stride) is not int or stride not in (1,10) or (stride==10 and not sync):
@@ -273,17 +320,17 @@ def _load_loop(config_path, session, gps_plan=None):
     if type(effort_guard) is not bool or (effort_guard and
             (mode!='timed' or not same_frame_wait or steering is not None or restart or stride!=10)):
         raise ValueError('Effort guard requires the straight 0.5 s sampled current-frame diagnostic')
-    study = config.get('study_mode')
     route = None
     if study is not None:
         if (study not in ('A','B','C','D') or mode!='timed' or camera_profile!='stock' or stride!=1
-                or restart or effort_guard or steering is None or 'worker_launch' not in config):
-            raise ValueError('Official study uses the pinned launcher, stock optics, calibrated steer and full ticks')
-        route = GpsRoutePlan(gps_plan)
+                or restart or effort_guard or steering is None or 'worker_launch' not in config
+                or not {'steering_max_command','longitudinal_calibration'} <= config.keys()):
+            raise ValueError('Study uses the pinned launcher, stock optics, both control profiles and full ticks')
+        route = GpsRoutePlan(gps_plan, max_pace_mps=calibrated_route_pace(steering[-1]))
         seed = os.environ.get('MV_STUDY_EPISODE_SEED', '')
         if fullmatch(r'[0-9]{1,10}', seed) is None or int(seed) >= 2**32:
             raise ValueError('Study requires an explicit episode seed')
-        args.extend(('--study-mode',study,'--study-seed',seed))
+        args.extend(('--study-mode',study,'--study-seed',seed,'--clear-history-on-gap'))
     args.extend(('--slow-mode',mode,'--camera-profile',camera_profile))
     if effort_guard:
         args.append('--limit-slow-forward-effort')

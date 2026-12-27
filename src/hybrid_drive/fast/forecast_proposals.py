@@ -56,6 +56,14 @@ class ForecastObject:
 
 
 @dataclass(frozen=True)
+class InitialOverlap:
+    actor: ForecastObject
+    gap_m: float
+    worst_gap_m: float
+    initial_samples: int
+
+
+@dataclass(frozen=True)
 class ProposalDiagnostic:
     """The minimum signed SAT axis gap over all object/sample pairs.
 
@@ -70,6 +78,19 @@ class ProposalDiagnostic:
     first_overlap_s: float | None
     overlap_sample_count: int
     overlapping_object_ids: tuple[str, ...]
+    initial_overlaps: tuple[InitialOverlap, ...] = ()
+    next_entry_s: float | None = None
+    dense_poses: tuple[tuple[float, float, float], ...] = ()
+
+    @property
+    def initial_front_priority(self):
+        # A shorter overlap is not a benefit if achieved by driving through a
+        # stationary obstacle already touching the front of the vehicle.
+        if self.dense_poses and any(hit.actor.center_xyz[0] >= _EGO_FRONT_M
+                                    and math.hypot(*hit.actor.velocity_xy) <= 1e-8
+                                    for hit in self.initial_overlaps):
+            return self.next_entry_s is not None, math.hypot(*self.dense_poses[_SCORE_SUBSTEPS][:2])
+        return False, 0.
 
 
 @dataclass(frozen=True)
@@ -120,6 +141,7 @@ def propose_from_forecast(
     We score rectangular footprints from t=0 every 0.125 s, with constant yaw/velocity for objects.
     An untouched profile keeps its nominal priority; touched ones are ordered
     by fewer affected samples, later first contact, then higher minimum gap.
+    A stationary front overlap instead prioritizes avoiding new entries and limiting initial travel.
     Empty forecasts retain nominal order without reporting a clearance value.
     """
     snapshot_id = identifier(snapshot_id, "snapshot_id")
@@ -273,21 +295,38 @@ def _forecast_footprints(objects, times):
 
 
 def _diagnose(name, dense_x, times, footprints, objects) -> ProposalDiagnostic:
+    poses = tuple((float(x), 0., 0.) for x in dense_x)
     if footprints is None:
-        return ProposalDiagnostic(name, None, None, 0, ())
+        return ProposalDiagnostic(name, None, None, 0, (), dense_poses=poses)
     positions, axes, supports = footprints
     centers = np.column_stack((dense_x + (_EGO_FRONT_M - _EGO_REAR_M) / 2, np.zeros_like(dense_x)))
     offsets = positions - centers[None, :, :]
     gap = (np.abs(np.einsum("ntd,nkd->ntk", offsets, axes)) - supports[:, None, :]).max(axis=2)
     gap[np.abs(gap) <= _TOUCH_TOL_M] = 0.0
-    touches = gap <= 0.0
+    return contact_diagnostic(name, gap, times, objects, dense_poses=poses)
+
+
+def contact_diagnostic(name, gaps, times, objects, *, dense_poses=()):
+    """Preserve the ranked Fast metrics; inspect each track before reducing over actors."""
+    touches = gaps <= 0.
     samples = np.flatnonzero(touches.any(axis=0))
+    initial = ()
+    entry = None
+    if len(samples) and samples[0] == 0:
+        continuous = np.logical_and.accumulate(touches, axis=1)
+        initial = tuple(InitialOverlap(objects[i], float(gaps[i, 0]), float(gaps[i].min()),
+                                       int(continuous[i].sum()))
+                        for i in np.flatnonzero(touches[:, 0]))
+        starts = np.flatnonzero((~touches[:, :-1] & touches[:, 1:]).any(axis=0))
+        if len(starts):
+            entry = float(times[starts[0]+1])
     return ProposalDiagnostic(
         candidate_id=name,
-        min_axis_gap_m=float(gap.min()),
+        min_axis_gap_m=float(gaps.min()),
         first_overlap_s=float(times[samples[0]]) if len(samples) else None,
         overlap_sample_count=len(samples),
-        overlapping_object_ids=tuple(obj.object_id for obj, touched in zip(objects, touches.any(axis=1)) if touched),
+        overlapping_object_ids=tuple(obj.object_id for obj, touched in zip(objects, touches.any(axis=1), strict=True) if touched),
+        initial_overlaps=initial, next_entry_s=entry, dense_poses=dense_poses,
     )
 
 
@@ -295,7 +334,8 @@ def _preference(priority: int, diagnostic: ProposalDiagnostic) -> tuple:
     if diagnostic.first_overlap_s is None:
         return (0, 0, 0, 0, priority)
     return (
-        1, diagnostic.overlap_sample_count, -diagnostic.first_overlap_s, -diagnostic.min_axis_gap_m, priority,
+        1, diagnostic.initial_front_priority, diagnostic.overlap_sample_count,
+        -diagnostic.first_overlap_s, -diagnostic.min_axis_gap_m, priority,
     )
 
 

@@ -10,9 +10,9 @@ from re import fullmatch
 import numpy as np
 from PIL import Image
 
-from carla_steering import SimulatorSteeringProfile, request_steering
+from carla_steering import SimulatorLongitudinalProfile, SimulatorSteeringProfile, request_steering
 from carla_wire import (
-    CAMERA_NAMES, CAMERA_SHAPE, HEIGHT, WIDTH, camera_geometry,
+    CAMERA_NAMES, HEIGHT, WIDTH, camera_geometry,
     ControlReply, FrameStamp, RawObservation, matches_fixed_tick_grid, stop_reply,
 )
 from hybrid_drive.contracts._validation import finite_real
@@ -79,7 +79,8 @@ class BoundDecision:
 class SensorHistory:
     """One physical simulator session; 20 Hz clock frame increments and 0.5 s pairs."""
 
-    def __init__(self, *, session: str, rear_axle_in_actor_ue_m, pinhole_verified: bool, camera_profile: str="stock"):
+    def __init__(self, *, session: str, rear_axle_in_actor_ue_m, pinhole_verified: bool,
+                 camera_profile: str="stock", clear_on_gap=False):
         if pinhole_verified is not True:
             raise ValueError("Confirm a pinhole/rectified RGB profile before exposing its nominal calibration")
         self._session = FrameStamp(session, 0, 0).session
@@ -87,6 +88,7 @@ class SensorHistory:
         self._first = None
         self._last_frame = None
         self._by_frame = {}
+        self._clear_on_gap = clear_on_gap
 
     def accept(self, packet: RawObservation) -> ObservationPair:
         if not isinstance(packet, RawObservation) or packet.stamp.session != self._session:
@@ -97,6 +99,8 @@ class SensorHistory:
         if self._first is not None:
             if not matches_fixed_tick_grid(self._first, stamp):
                 raise ValueError("Frame number and game clock disagree at fixed 20 Hz")
+        if self._clear_on_gap and self._last_frame is not None and stamp.frame != self._last_frame+1:
+            self._by_frame.clear()
         previous = self._by_frame.get(stamp.frame - HISTORY_TICKS)
         current = _snapshot_pair(packet, self._rig, self._rig_id)
         self._by_frame = {
@@ -112,7 +116,8 @@ class SensorHistory:
 def translate_control(current: SensorObservation, expected_plan: CandidateSet | None,
                       bound: BoundDecision | None, *, opened_s: float, now_s: float, deadline_s: float,
                       limits: KinematicLimits, steering_profile: SimulatorSteeringProfile | None = None,
-                      allow_calibrated_zero_speed=False) -> ControlReply:
+                      allow_calibrated_zero_speed=False,
+                      longitudinal_profile: SimulatorLongitudinalProfile | None = None) -> ControlReply:
     """Issue one normalized command, nowhere outside the simulated loop.
 
     The caller supplies the active candidate set and trusted monotonic window.
@@ -164,20 +169,32 @@ def translate_control(current: SensorObservation, expected_plan: CandidateSet | 
             or not np.array_equal(selection.trajectory.poses, trajectory.poses)
             or not check_kinematics(trajectory, motion, limits).within_limits):
         return stop("inadmissible")
-    command = _longitudinal_command(trajectory, motion)
-    if steering_profile is not None and not isinstance(steering_profile, SimulatorSteeringProfile):
-        return stop("controller_scope")
-    if command is None and steering_profile is not None:
-        steering = request_steering(trajectory,motion,steering_profile,
-                                    allow_calibrated_zero_speed=allow_calibrated_zero_speed)
-        if steering is not None:
-            effort = _longitudinal_effort(steering.first_interval_arc_m, motion, trajectory.interval_s, slack=1e-8)
-            if effort is not None:
-                command = (steering.ue_steer, *effort)
+    command = preview_control(trajectory, motion, longitudinal_profile, steering_profile,
+                              allow_calibrated_zero_speed=allow_calibrated_zero_speed)
     if command is None:
         return stop("controller_scope")
     return ControlReply(current.stamp, current.source_sha256, "candidate", command,
                         allow_steering=steering_profile is not None)
+
+
+def preview_control(trajectory, motion, longitudinal_profile, steering_profile, *, allow_calibrated_zero_speed):
+    """Control projection only. Binding, expiry and authorization stay in translate_control."""
+    if motion is None:
+        return None
+    if longitudinal_profile is not None and not isinstance(longitudinal_profile, SimulatorLongitudinalProfile):
+        return None
+    command = _longitudinal_command(trajectory, motion, longitudinal_profile)
+    if steering_profile is not None and not isinstance(steering_profile, SimulatorSteeringProfile):
+        return None
+    if command is None and steering_profile is not None:
+        steering = request_steering(trajectory,motion,steering_profile,
+                                    allow_calibrated_zero_speed=allow_calibrated_zero_speed)
+        if steering is not None:
+            effort = _longitudinal_effort(steering.first_interval_arc_m, motion, trajectory.interval_s,
+                                           longitudinal_profile, next_distance=steering.second_interval_arc_m)
+            if effort is not None:
+                command = (steering.ue_steer, *effort)
+    return command
 
 
 def _plan_matches_observation(plan, snapshot):
@@ -191,21 +208,35 @@ def _plan_matches_observation(plan, snapshot):
     return abs(expected.x - x) <= 1e-8 and abs(expected.y - y) <= 1e-8 and abs(rotation_error) <= 1e-8
 
 
-def _longitudinal_command(trajectory, motion):
+def _longitudinal_command(trajectory, motion, profile):
     poses, dt = trajectory.poses, trajectory.interval_s
     if (not .05 <= dt <= 1. or motion.vx_mps < 0 or abs(motion.vy_mps) > .25
             or np.any(np.abs(poses[:, 1:]) > 1e-8)
             or poses[0, 0] < 0 or np.any(np.diff(poses[:, 0]) < -1e-8)):
         return None
-    effort = _longitudinal_effort(float(poses[0, 0]), motion, dt, slack=1e-8)
+    effort = _longitudinal_effort(float(poses[0, 0]), motion, dt, profile,
+                                   next_distance=float(poses[1, 0]-poses[0, 0]) if len(poses)>1 else None)
     return None if effort is None else (0., *effort)
 
 
-def _longitudinal_effort(distance, motion, dt, *, slack):
+def _longitudinal_effort(distance, motion, dt, profile, *, next_distance=None):
     acceleration = 2. * (distance - dt * motion.vx_mps) / dt**2
-    # Bench2Drive gains must be measured on its ego vehicle; these are prototype gains.
-    if not -6. - slack <= acceleration <= 2. + slack:
+    if not -6. - 1e-8 <= acceleration <= 2. + 1e-8:
         return None
+    if profile is not None:
+        if distance <= 1e-8 or next_distance is not None and next_distance <= 1e-8:
+            return profile.command(motion.vx_mps, 0.)
+        # For a continuous linear-jerk segment, a_next = 6*(s-vt)/t²-2*a_now.
+        # Track the requested acceleration, not the residual momentum at the
+        # end of this segment: using the latter feeds engine/brake lag back
+        # with the wrong sign on each 50 ms recalculation.
+        demand = 3.*acceleration - 2.*motion.ax_mps2
+        if acceleration <= 0. and demand > 0. and (next_distance is None or next_distance/dt <= motion.vx_mps+1e-8):
+            demand = 0.
+        demand = min(2., max(-6., demand))
+        target_speed = motion.vx_mps + dt*demand
+        return profile.command(motion.vx_mps, max(0., target_speed))
+    # The uncalibrated mapping is retained only for old isolated diagnostics.
     if abs(acceleration) <= 1e-8:
         return (0., 0.)
     if acceleration > 0:
@@ -235,11 +266,11 @@ def _snapshot_pair(packet, rig, rig_id):
     motion = EgoMotion(vx, -vy, ax, -ay)
     high, low = [], []
     for direction, calib, raw in zip(SURROUND_ORDER, rig, packet.bgra, strict=True):
-        bgra = np.frombuffer(raw, dtype=np.uint8).reshape(CAMERA_SHAPE)
-        rgb = np.ascontiguousarray(bgra[..., 2::-1])
+        image = Image.frombytes("RGB", (WIDTH, HEIGHT), raw, "raw", "BGRX")
+        rgb = np.asarray(image)
         # The wrapper only exposes an associated frame ID, not per-camera exposure times.
         high.append(SurroundView(direction, calib, rgb))
-        tiny = Image.fromarray(rgb).resize(LOW_SIZE, Image.Resampling.LANCZOS)
+        tiny = image.resize(LOW_SIZE, Image.Resampling.LANCZOS)
         low.append(SurroundView(direction, calib.resized(*LOW_SIZE), np.asarray(tiny)))
     args = (_snapshot_id(stamp), stamp.sim_us, ego_to_world, motion)
     high_snapshot = CameraSnapshot(*args, high, rig_id=rig_id)
