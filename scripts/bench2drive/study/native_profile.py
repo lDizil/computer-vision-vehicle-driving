@@ -1,7 +1,6 @@
 """Build a local manifest from the verified MV-evidence model layout (no downloads)."""
 
 import argparse
-from hashlib import file_digest
 import importlib.metadata
 import json
 from pathlib import Path
@@ -9,6 +8,7 @@ import platform
 import sys
 
 from native_worker_factory import ACCELERATION_SOURCES, FACTORY_PATH, PACE_PATH, WORKER_PATH, _LINUX_CUDA_DINO_PACKAGES, _MODEL_ASSETS
+from study.diagnostics_io import file_sha256 as digest
 
 
 ADAPTERS = {'metric_observer':'metric_observer/metric_observer.py',
@@ -27,12 +27,6 @@ PINNED_RUNTIME = ('scripts/bench2drive/study/adaptive_trigger.py','scripts/bench
                   'src/hybrid_drive/safety/timed_contact.py','src/hybrid_drive/safety/timed_veto.py',
                   'src/hybrid_drive/fast/forecast_proposals.py',
                   'src/hybrid_drive/experiments/curved_fast.py','src/hybrid_drive/neural/native_scene_backbones.py')
-
-
-def digest(path):
-    with path.open('rb') as handle:
-        return file_digest(handle,'sha256').hexdigest()
-
 
 
 def _reference(path):
