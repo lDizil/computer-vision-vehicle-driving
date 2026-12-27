@@ -51,7 +51,7 @@ class BevGrid:
 
 
 @torch.no_grad()
-def lift_features(features: SurroundFeatures, reference: CameraSnapshot, grid: BevGrid) -> tuple[Tensor, Tensor]:
+def lift_features(features: SurroundFeatures, reference: CameraSnapshot, grid: BevGrid, *, use_cuda: bool = False) -> tuple[Tensor, Tensor]:
     """Sample patch maps at an ego-fixed set of 3D points, masking off-camera samples."""
     snapshot = features.snapshot
     _validate_pair(snapshot, reference)
@@ -75,13 +75,19 @@ def lift_features(features: SurroundFeatures, reference: CameraSnapshot, grid: B
     grid_uv = 2 * (uv+.5) / size - 1
     visible = (z >= near) & np.isfinite(grid_uv).all(axis=-1) & (np.abs(grid_uv) <= 1).all(axis=-1)
     grid_uv[~visible] = 0
+    if use_cuda:
+        maps = maps.cuda()
     samples = torch.as_tensor(grid_uv.reshape(6, -1, grid.cols, 2), dtype=maps.dtype, device=maps.device)
     lifted = grid_sample(maps[0], samples, mode="bilinear", padding_mode="border", align_corners=False)
     lifted = lifted.reshape(6, maps.shape[2], len(grid.heights_m), grid.rows, grid.cols)
     weight = torch.as_tensor(visible[:, None], device=maps.device, dtype=maps.dtype)
     count = weight.sum(dim=(0, 2))
-    pooled = (lifted * weight).sum(dim=(0, 2)) / count.clamp_min(1)
-    return pooled, count / (6 * len(grid.heights_m))
+    weighted = lifted * weight
+    # Match the order of the three-plane CPU reduction on CUDA.
+    total = weighted.sum(2).sum(0) if use_cuda and len(grid.heights_m) == 3 else weighted.sum(dim=(0, 2))
+    pooled = total / count.clamp_min(1)
+    coverage = count / (6 * len(grid.heights_m))
+    return (pooled.cpu(), coverage.cpu()) if use_cuda else (pooled, coverage)
 
 
 @torch.no_grad()

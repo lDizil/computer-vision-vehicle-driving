@@ -34,7 +34,14 @@ _MANDATORY = frozenset((
     "repository_sources", "repository_head", "adapter_sources", "model_assets", "sparse4d_assets",
 ))
 _OPTIONS = frozenset(("refine_braking", "reuse_adjacent_features", "replacement_boxes", "fast_pace_target_mps",
-                      "linux_candidate", "mac_fast_component_mps"))
+                      "linux_candidate", "mac_fast_component_mps", "linux_cuda_dino", "accelerated", "packed_detector"))
+_LINUX_CUDA_DINO_PACKAGES = {"torch": "2.8.0+cu126", "torchvision": "0.23.0+cu126"}
+ACCELERATION_SOURCES = (
+    "src/hybrid_drive/fast/metric_bev.py",
+    "src/hybrid_drive/fast/ground_road_projection.py",
+    *("scripts/bench2drive/acceleration/" + name + ".py" for name in
+      ("__init__", "fused", "packing", "runtime", "stream", "frame_ipc")),
+)
 _attestation = None
 
 
@@ -68,8 +75,16 @@ def read_manifest(path, expected_sha=None):
             or not all(type(value) is str and value and fullmatch(r"[A-Za-z0-9_.-]+", name)
                        for name, value in runtime["packages"].items())):
         raise ValueError("Expected an explicit package and interpreter profile")
-    if not all(type(manifest.get(name, False)) is bool for name in ("refine_braking", "reuse_adjacent_features", "linux_candidate", "mac_fast_component_mps")):
+    switches = ("refine_braking", "reuse_adjacent_features", "linux_candidate",
+                "mac_fast_component_mps", "linux_cuda_dino", "accelerated", "packed_detector")
+    if not all(type(manifest.get(name, False)) is bool for name in switches):
         raise ValueError("Native experimental switches must be booleans")
+    if manifest.get("linux_cuda_dino"):
+        if (not manifest.get("linux_candidate") or manifest.get("mac_fast_component_mps")
+                or (runtime["system"], runtime["machine"]) not in {("Linux", "x86_64"), ("Linux", "amd64")}
+                or any(runtime["packages"].get(name) != expected
+                       for name, expected in _LINUX_CUDA_DINO_PACKAGES.items())):
+            raise ValueError("CUDA DINO diagnostics require the isolated Linux amd64 cu126 package profile")
     if type(manifest["repository_head"]) is not str:
         raise ValueError("Expected a source revision note")
     sources = manifest["repository_sources"]
@@ -77,6 +92,15 @@ def read_manifest(path, expected_sha=None):
             or not all(_relative(name).startswith(("src/hybrid_drive/", "scripts/bench2drive/"))
                        and _hex(value) for name, value in sources.items())):
         raise ValueError("Pin the repository worker and factory and restrict source names to code")
+    if manifest.get("accelerated"):
+        if (not (manifest.get("linux_cuda_dino") or manifest.get("mac_fast_component_mps"))
+                or not manifest.get("reuse_adjacent_features")
+                or not set(ACCELERATION_SOURCES) <= sources.keys()):
+            raise ValueError("Acceleration requires pinned sources, feature reuse and a GPU profile")
+        if manifest.get("linux_cuda_dino") and manifest.get("packed_detector") and "cupy-cuda12x" not in runtime["packages"]:
+            raise ValueError("The packed CUDA detector requires a pinned CuPy runtime")
+    elif manifest.get("packed_detector"):
+        raise ValueError("The packed detector requires acceleration")
     if "fast_pace_target_mps" in manifest:
         value = manifest["fast_pace_target_mps"]
         if type(value) not in (int,float) or not .3<value<=8. or PACE_PATH not in sources:
@@ -163,6 +187,10 @@ def create_backend():
     from hybrid_drive.experiments.object_time_hybrid import ObjectTimeHybrid
     from hybrid_drive.neural.surround_features import SharedSurroundEncoder
 
+    cuda_dino = manifest.get('linux_cuda_dino',False)
+    if cuda_dino:
+        runtime['cuda_dino'] = _setup_cuda_dino(torch)
+
     sources = manifest["adapter_sources"]
     linux = manifest.get("linux_candidate", False)
     mac_mps = manifest.get('mac_fast_component_mps',False)
@@ -193,7 +221,9 @@ def create_backend():
         # Archive has a native-cycle adapter importing the old Darwin entry.
         # Rebind only that verified module's loader, not its imported model
         # graph, artifact checks, model weights, or process-wide symbols.
-        cycle.load_native_scene_bridge = lambda path: load_native_scene_bridge(path, linux_candidate=True)
+        cycle.load_native_scene_bridge = lambda path: load_native_scene_bridge(
+            path, linux_candidate=True, linux_cuda_dino=cuda_dino,
+        )
     stack, bridge_sha, profile = cycle.load_native_cycle()
     stack.fast.refine_braking = manifest.get("refine_braking", False)
     torch.set_num_threads(4)
@@ -213,21 +243,28 @@ def create_backend():
         from hybrid_drive.experiments.pace_target_fast import PaceTargetFast
         planner = PaceTargetFast(planner,pace)
     encoder = stack.encoder
-    if mac_mps:
-        if not torch.backends.mps.is_available():
+    if mac_mps or cuda_dino:
+        device = 'cuda:0' if cuda_dino else 'mps'
+        if mac_mps and not torch.backends.mps.is_available():
             raise RuntimeError('Requested experimental DINO MPS device is not available in the isolated worker')
         patch = getattr(stack.encoder,'_patch_encoder')
-        patch.to('mps')
+        patch.to(device)
 
-        def encode_mps(cpu_pixels):
-            return patch(cpu_pixels.to('mps')).cpu()
+        def encode_accelerated(cpu_pixels):
+            return patch(cpu_pixels.to(device)).cpu()
 
-        encoder = SharedSurroundEncoder(encode_mps,encoder_id=stack.encoder._encoder_id+'-mps-diagnostic',
+        suffix = 'cuda-dino-diagnostic' if cuda_dino else 'mps-diagnostic'
+        encoder = SharedSurroundEncoder(encode_accelerated,encoder_id=stack.encoder._encoder_id+'-'+suffix,
                                          resize_wh=stack.encoder._resize_wh)
     backend = ObjectTimeHybrid(encoder, planner, stack.risk, stack.language,
                                CanonicalSparse4DObserver(stack.observer, build_frame_batch=lambda capture:
                                    observer._camera_batch(capture, stack.observer._prep)),
-                               reuse_adjacent_features=manifest.get("reuse_adjacent_features", False))
+                               reuse_adjacent_features=manifest.get("reuse_adjacent_features", False),
+                               feature_history_ticks=10 if manifest.get("accelerated") else 1)
+    if manifest.get("accelerated"):
+        from acceleration.runtime import install
+        install(backend, "cuda" if cuda_dino else "mps", packed_detector=manifest.get("packed_detector", False))
+        runtime["acceleration"] = "packed" if manifest.get("packed_detector") else "base"
     runtime["threads"] = {"torch_intraop": torch.get_num_threads(), "torch_interop": torch.get_num_interop_threads(),
                           "opencv_requested": 1, "opencv_reported": cv2.getNumThreads()}
     _attestation = _describe_backend(backend, fast, manifest, runtime, bridge_sha, profile,
@@ -237,10 +274,21 @@ def create_backend():
     _attestation["reuse_adjacent_features"]=manifest.get("reuse_adjacent_features", False)
     _attestation["fast_pace_target_mps"]=pace
     _attestation['mac_fast_component_mps']=mac_mps
+    _attestation['linux_cuda_dino']=cuda_dino
     print("MV_ADJACENT_FEATURES " + json.dumps(_attestation["reuse_adjacent_features"]), file=sys.stderr,flush=True)
     print("MV_BOX_PROFILE "+json.dumps(_attestation["active_box_profile"],sort_keys=True),file=sys.stderr,flush=True)
     print("MV_FAST_PACE_TARGET "+json.dumps(pace),file=sys.stderr,flush=True)
     return backend
+
+
+def _setup_cuda_dino(torch):
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1 or torch.version.cuda != '12.6':
+        raise RuntimeError('CUDA DINO requires exactly one isolated CUDA 12.6 device')
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    return {'name': torch.cuda.get_device_name(0), 'capability': list(torch.cuda.get_device_capability(0)),
+            'cuda_runtime': torch.version.cuda, 'tf32_matmul': torch.backends.cuda.matmul.allow_tf32,
+            'tf32_cudnn': torch.backends.cudnn.allow_tf32, 'dtype': 'float32', 'feature_return_device': 'cpu'}
 
 
 def loaded_attestation():
@@ -319,10 +367,25 @@ def _describe_backend(backend,base_fast,manifest,runtime,bridge_sha,profile,*,vi
         "pythia": backend.language.backbone,
         "independent_detector": sparse.base.detector,
     }
-    devices = {k:'mps' if k=='dino' and manifest.get('mac_fast_component_mps') else 'cpu' for k in models}
+    devices = dict.fromkeys(models, 'cpu')
+    if manifest.get('mac_fast_component_mps'):
+        devices['dino'] = 'mps'
+    if manifest.get('linux_cuda_dino'):
+        devices['dino'] = 'cuda'
+    if manifest.get("packed_detector"):
+        devices["independent_detector"] = devices["dino"]
     for key,model in models.items():
-        if model.training or any(p.requires_grad or p.device.type!=devices[key] for p in model.parameters()):
-            raise RuntimeError('Expected frozen models on their explicitly pinned devices')
+        if model.training:
+            raise RuntimeError(f'Expected a frozen {key} model')
+        for name, parameter in model.named_parameters():
+            expected = devices[key]
+            if key == 'independent_detector' and name.startswith('depth_branch.'):
+                # Sparse4D never evaluates the auxiliary training branch during inference.
+                expected = 'cpu'
+            if parameter.requires_grad or parameter.device.type != expected:
+                raise RuntimeError(f'Expected frozen {key}.{name} on {expected}')
+    if manifest.get("packed_detector"):
+        devices["independent_detector_depth_branch"] = "cpu"
     return {
         "schema": "mv-native-object-time-preflight-v1",
         "status": "worker_factory_loaded",
@@ -337,7 +400,7 @@ def _describe_backend(backend,base_fast,manifest,runtime,bridge_sha,profile,*,vi
             "base_observer": type(backend.observer.legacy_capture).__qualname__,
         },
         "runtime": runtime | {"os_release": platform.release(),
-                              "model_devices": devices, "model_device": "mixed" if manifest.get('mac_fast_component_mps') else "cpu",
+                              "model_devices": devices, "model_device": "mixed" if any(dev != "cpu" for dev in devices.values()) else "cpu",
                               "linux_candidate": manifest.get("linux_candidate", False)},
         "models": {name: {"class": type(model).__qualname__, "parameters": sum(p.numel() for p in model.parameters())}
                    for name, model in models.items()},

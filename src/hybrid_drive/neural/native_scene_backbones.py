@@ -1,4 +1,4 @@
-"""Explicit offline CPU profiles for the frozen MV scene-bridge backbones."""
+"""Explicit offline loader profiles for the frozen MV scene-bridge backbones."""
 from importlib.metadata import version
 import platform
 
@@ -17,9 +17,9 @@ _NATIVE_PACKAGES = {
 _SCENE_PROMPT_IDS = (688, 253, 16589, 6200, 13, 310, 253, 4236, 7431, 13230, 32, 35378)
 
 
-def load_native_scene_bridge(asset_root, *, linux_candidate=False):
+def load_native_scene_bridge(asset_root, *, linux_candidate=False, linux_cuda_dino=False):
     """Load locally verified scene-bridge assets on CPU; never use a downloader."""
-    runtime = _native_runtime(linux_candidate=linux_candidate)
+    runtime = _native_runtime(linux_candidate=linux_candidate, linux_cuda_dino=linux_cuda_dino)
     vision_path, language_path, provenance = verify_alignment_models(asset_root)
 
     from transformers import GPTNeoXConfig, GPTNeoXForCausalLM, GPTNeoXTokenizerFast
@@ -49,22 +49,28 @@ def load_native_scene_bridge(asset_root, *, linux_candidate=False):
     return vision, language, provenance
 
 
-def _native_runtime(*, linux_candidate=False):
+def _native_runtime(*, linux_candidate=False, linux_cuda_dino=False):
     host = platform.system(), platform.machine()
     linux = host[0] == 'Linux' and host[1] in ('x86_64','amd64')
-    if type(linux_candidate) is not bool or not (linux if linux_candidate else host==('Darwin','arm64')):
+    if (type(linux_candidate) is not bool or type(linux_cuda_dino) is not bool
+            or linux_cuda_dino and not linux_candidate
+            or not (linux if linux_candidate else host==('Darwin','arm64'))):
         raise RuntimeError('The selected offline backbone profile does not match the host')
     packages = {}
     for package, expected in _NATIVE_PACKAGES.items():
         if linux and package == 'torch':
-            expected += '+cpu'
+            expected += '+cu126' if linux_cuda_dino else '+cpu'
         actual = version(package)
         if actual != expected:
             raise RuntimeError(f"Native scene bridge requires {package}=={expected}, found {actual}")
         packages[package] = actual
+    if linux_cuda_dino:
+        profile = "scene-bridge-linux-amd64-cu126-dino-diagnostic-v1"
+    else:
+        profile = "scene-bridge-linux-amd64-cpu-candidate-v1" if linux else "scene-bridge-native-macos-arm64-v1"
     return {
         **packages,
-        "profile": "scene-bridge-linux-amd64-cpu-candidate-v1" if linux else "scene-bridge-native-macos-arm64-v1",
+        "profile": profile,
         "device": "cpu", "dtype": "float32", "attention": "eager",
         "python": platform.python_version(), "os_release": platform.release() if linux else platform.mac_ver()[0],
         "legacy_linux_bit_parity": False,

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import stat
 import sys
 import tempfile
 
@@ -21,6 +22,7 @@ from native_worker_factory import (
 
 _SANDBOX = "/usr/bin/sandbox-exec"
 _BWRAP = "/usr/bin/bwrap"
+_CUDA_DINO_DEVICE_NODES = ("/dev/nvidia0", "/dev/nvidiactl", "/dev/nvidia-uvm")
 _WORKER_OPTIONS = frozenset((
     "--session", "--rear-axle-in-actor-ue-m", "--pinhole-verified", "--reply-budget-s", "--slow-budget-s",
     "--same-frame-wait-s", "--paused-simulator", "--slow-mode", "--surface-lab-delivery-lag-s",
@@ -79,8 +81,10 @@ def run(args, worker_args):
     manifest, digest = read_manifest(path)
     runtime = manifest["runtime"]
     linux = manifest.get("linux_candidate", False)
-    support = _host_status(platform.system(), platform.machine(), runtime, linux=linux)
-    if not args.inventory and support not in ("eligible_platform", "explicit_linux_candidate"):
+    cuda_dino = manifest.get("linux_cuda_dino", False)
+    support = _host_status(platform.system(), platform.machine(), runtime, linux=linux, cuda_dino=cuda_dino)
+    if not args.inventory and support not in (
+            "eligible_platform", "explicit_linux_candidate", "explicit_linux_cuda_dino_diagnostic"):
         raise RuntimeError(_explain_host_failure(support))
 
     path = path.resolve(strict=True)
@@ -113,31 +117,37 @@ def run(args, worker_args):
     executable = _BWRAP if linux else _SANDBOX
     if not Path(executable).is_file() or not os.access(executable, os.X_OK):
         raise RuntimeError(f"{executable} is required; the launcher will not run without isolation")
+    cuda_nodes = _cuda_device_nodes() if cuda_dino else ()
     os.umask(0o077)
     scratch = Path(tempfile.mkdtemp(prefix="mv-native-worker-", dir=str(parent) if parent else None)).resolve()
     for name in ("home", "tmp", "cache", "pycache"):
         (scratch / name).mkdir()
     env = _clean_environment(repo, path, digest, scratch)
+    if cuda_dino:
+        env.update(CUDA_VISIBLE_DEVICES='0', CUDA_DEVICE_ORDER='PCI_BUS_ID', NVIDIA_TF32_OVERRIDE='0')
     child_args = ["-B", "-P", "-s", "-u"]
     if args.preflight:
         child_args.extend(("-c", _PREFLIGHT))
     else:
         child_args.extend((str(repo / WORKER_PATH), *worker_args, "--factory", FACTORY))
-    command = (_linux_command(directories, artifacts, scratch, python_path, child_args) if linux else
+    command = (_linux_command(directories, artifacts, scratch, python_path, child_args, cuda_nodes=cuda_nodes) if linux else
                [_SANDBOX, "-p", _darwin_profile(directories, artifacts, scratch), str(python_path), *child_args])
     print("MV_NATIVE_WORKER " + json.dumps({"manifest_sha256": digest, "scratch": str(scratch),
-                                            "host_profile": support}, sort_keys=True),
+                                            "host_profile": support,
+                                            **({"cuda_device_nodes": cuda_nodes} if cuda_dino else {})}, sort_keys=True),
           file=sys.stderr, flush=True)
     # Keep one supervised PID: FrameSupervisor terminates its direct child, not a process group.
     os.chdir(str(scratch))
     os.execve(executable, command, env)
 
 
-def _host_status(system, machine, runtime, *, linux=False):
+def _host_status(system, machine, runtime, *, linux=False, cuda_dino=False):
+    if cuda_dino and not linux:
+        return "unqualified_host"
     if linux:
         if system != 'Linux' or machine not in ('x86_64','amd64'):
             return "unqualified_host"
-        status = "explicit_linux_candidate"
+        status = "explicit_linux_cuda_dino_diagnostic" if cuda_dino else "explicit_linux_candidate"
     else:
         if system != "Darwin" or machine != "arm64":
             return "unqualified_host"
@@ -248,10 +258,26 @@ def _darwin_profile(directories, artifacts, scratch):
 
 
 
-def _linux_command(directories, artifacts, scratch, python_path, child_args):
-    # No host home, CARLA, evaluator results, network or GPU is passed to the
-    # CPU model process. GPU rendering belongs to the separate evaluator/host.
+def _cuda_device_nodes():
+    for node in _CUDA_DINO_DEVICE_NODES:
+        path = Path(node)
+        try:
+            is_char = stat.S_ISCHR(path.lstat().st_mode)
+        except OSError as error:
+            raise RuntimeError("CUDA DINO requires the concrete NVIDIA device node {}".format(node)) from error
+        if not is_char:
+            raise RuntimeError("CUDA DINO requires a character device, without symlink: {}".format(node))
+    return _CUDA_DINO_DEVICE_NODES
+
+
+def _linux_command(directories, artifacts, scratch, python_path, child_args, *, cuda_nodes=()):
+    # No host home, CARLA, evaluator results, or network is passed to the worker.
+    # Only the opt-in diagnostic receives the three fixed CUDA device nodes.
+    if cuda_nodes not in ((), _CUDA_DINO_DEVICE_NODES):
+        raise ValueError("Unexpected device scope for the Linux worker")
     args = [_BWRAP, '--unshare-all', '--die-with-parent', '--new-session', '--proc', '/proc', '--dev', '/dev']
+    for node in cuda_nodes:
+        args.extend(('--dev-bind', node, node))
     for value in ('/usr/lib', '/usr/lib64', '/usr/share/zoneinfo', '/etc/ld.so.cache', '/etc/localtime'):
         if Path(value).is_file() or Path(value).is_dir():
             args.extend(('--ro-bind', value, value))

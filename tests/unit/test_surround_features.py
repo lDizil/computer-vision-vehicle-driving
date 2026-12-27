@@ -132,3 +132,23 @@ def test_streaming_reuse_preserves_plan_and_never_uses_changed_tensor_as_history
     assert run(True,prime=True)==(4,pinned)
     assert run(True,changed_history=True)==(5,pinned)
     assert run(True,copied_history=True)==(5,pinned)
+
+
+def test_feature_history_reuses_the_ten_tick_predecessor_and_invalidates_on_rewind():
+    views = _snapshot().views
+    frames = [CameraSnapshot(f'history-{n}', n*50_000, np.eye(4), None, views, rig_id='same-rig')
+              for n in range(13)]
+    encoder = SharedSurroundEncoder(_toy_features, encoder_id='history', resize_wh=(10, 15))
+    baseline = ObjectTimeHybrid(encoder, None, None, None, None, reuse_adjacent_features=True)
+    for frame in frames[:2]:
+        baseline.prime_sensor_history(frame)
+    assert baseline._find_prior_features(frames[0]) is None
+    model = ObjectTimeHybrid(encoder, None, None, None, None, reuse_adjacent_features=True, feature_history_ticks=10)
+    for frame in frames[:10]:
+        model.prime_sensor_history(frame)
+    assert model._find_prior_features(frames[0]).snapshot is frames[0]
+    model.prime_sensor_history(frames[10])
+    assert model._find_prior_features(frames[0]) is None
+    assert model._find_prior_features(frames[1]).snapshot is frames[1]
+    model.prime_sensor_history(frames[1])
+    assert model._find_prior_features(frames[10]) is None
