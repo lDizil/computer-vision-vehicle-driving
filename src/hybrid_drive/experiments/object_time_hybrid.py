@@ -1,5 +1,6 @@
 """Two measured scene hypotheses in Slow, followed by an object/time veto."""
 
+from collections import deque
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
@@ -31,6 +32,10 @@ from hybrid_drive.safety.timed_veto import TimedVetoAudit, ground_timed_alternat
 TIMED_MODEL_VERSION = 'two-visual-contexts-timed-v3'
 SLOW_INPUT_ARMS = ('full', 'no_direct_side_rgb', 'no_fast_boxes', 'no_independent')
 
+# The 20 Hz runtime pairs each capture with the one 0.5 s earlier.
+_FEATURE_HISTORY_CAPACITY = 10
+_FEATURE_HISTORY_BYTES = 64 * 1024**2
+
 
 @dataclass(frozen=True)
 class ObjectTimeComparison:
@@ -53,10 +58,11 @@ class PreparedObjectTime:
 
 
 @dataclass(frozen=True, eq=False)
-class _AdjacentFeatures:
+class _FeatureHistoryEntry:
     encoder: object
     encoded: SurroundFeatures
     version: int
+    size_bytes: int
 
 
 @dataclass(frozen=True)
@@ -116,23 +122,27 @@ class ObjectTimeHybrid:
     and ``inspect`` independently and submit a fresh real-clock request.
     """
 
-    def __init__(self, encoder, fast, risk, language, observer, *, reuse_adjacent_features: bool = False):
+    def __init__(self, encoder, fast, risk, language, observer, *, reuse_adjacent_features: bool = False,
+                 feature_history_ticks: int = 1):
         if type(reuse_adjacent_features) is not bool:
-            raise ValueError('Adjacent reuse requires an explicit frozen streaming profile')
+            raise ValueError('Feature reuse requires an explicit frozen streaming profile')
         self.encoder = encoder
         self.fast = fast
         self.risk = risk
         self.language = language
         self.observer = observer
+        if type(feature_history_ticks) is not int or not 1 <= feature_history_ticks <= _FEATURE_HISTORY_CAPACITY:
+            raise ValueError('Feature history must fit the streaming window')
+        self._feature_history_ticks = feature_history_ticks
         self._reuse_adjacent = reuse_adjacent_features
-        self._adjacent: _AdjacentFeatures | None = None
+        self._feature_history: deque[_FeatureHistoryEntry] = deque()
 
     def prime_sensor_history(self, snapshot: CameraSnapshot) -> None:
-        """Use a real history-only capture to warm the opt-in frozen streaming encoder."""
+        """Warm the frozen encoder using only the actual history capture."""
         if self._reuse_adjacent:
-            self._adjacent = None
-            features = self.encoder.encode(snapshot)
-            self._retain_features(self.encoder,features)
+            encoder = self.encoder
+            self._check_feature_history(encoder, snapshot)
+            self._retain_features(encoder, encoder.encode(snapshot))
 
     @torch.no_grad()
     def prepare_fast(self, previous: CameraSnapshot, current: CameraSnapshot) -> PreparedObjectTime:
@@ -142,12 +152,10 @@ class ObjectTimeHybrid:
         motion = observed_planning_motion(current,previous)
         if not -.1<=motion.vx_mps<=60:
             raise OutOfPlanningEnvelope('Forward speed is outside the frozen planning envelope')
-        encoder, old = self.encoder, self._adjacent
-        self._adjacent = None
-        if (old is not None and old.encoder is encoder and old.encoded.snapshot is previous
-                and old.encoded.feature_maps._version == old.version):
-            prior_features = old.encoded
-        else:
+        encoder = self.encoder
+        self._check_feature_history(encoder, current)
+        prior_features = self._find_prior_features(previous)
+        if prior_features is None:
             prior_features = encoder.encode(previous)
         prior_version = prior_features.feature_maps._version
         features, output, _ = route_surround_scene(current,encoder,lambda f:self.fast(f,prior_features),lambda *_:None)
@@ -158,9 +166,36 @@ class ObjectTimeHybrid:
         return PreparedObjectTime(previous,current,features,features.feature_maps._version,output,plan,
                                   replace(motion,vx_mps=max(0.,motion.vx_mps)))
 
+    def _check_feature_history(self, encoder, current):
+        if not self._feature_history:
+            return
+        last = self._feature_history[-1]
+        snapshot = last.encoded.snapshot
+        if last.encoder is not encoder or snapshot.rig_id != current.rig_id or snapshot.ref_time_us >= current.ref_time_us:
+            self._feature_history.clear()
+
+    def _find_prior_features(self, previous):
+        for entry in self._feature_history:
+            if entry.encoded.snapshot is previous:
+                return entry.encoded if entry.encoded.feature_maps._version == entry.version else None
+        return None
+
     def _retain_features(self, encoder, features):
-        if self._reuse_adjacent:
-            self._adjacent = _AdjacentFeatures(encoder,features,features.feature_maps._version)
+        if not self._reuse_adjacent:
+            return
+        maps = features.feature_maps
+        size_bytes = maps.numel() * maps.element_size() + sum(
+            view.calibration.width * view.calibration.height * 3 for view in features.snapshot.views
+        )
+        if size_bytes > _FEATURE_HISTORY_BYTES:
+            return
+        total_bytes = sum(entry.size_bytes for entry in self._feature_history)
+        # Keep capture order rather than promoting the hit: the next frame
+        # needs the next-oldest available snapshot, not the most recent lookup.
+        while (len(self._feature_history) >= self._feature_history_ticks
+               or total_bytes + size_bytes > _FEATURE_HISTORY_BYTES):
+            total_bytes -= self._feature_history.popleft().size_bytes
+        self._feature_history.append(_FeatureHistoryEntry(encoder, features, maps._version, size_bytes))
 
     def compare(self, previous: CameraSnapshot, current: CameraSnapshot,
                 independent_pair: Callable[[],tuple[CameraSnapshot,CameraSnapshot]], *,

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -72,6 +73,18 @@ class WorkerBundleTest(unittest.TestCase):
     def write_manifest(self):
         return self.put(self.manifest_path, json.dumps(self.manifest).encode())
 
+    def test_packed_detector_requires_pinned_sources_and_gpu(self):
+        self.manifest.update(packed_detector=True, reuse_adjacent_features=True)
+        for options in ({}, {'accelerated': True}, {'mac_fast_component_mps': True}):
+            self.manifest.update(options)
+            self.write_manifest()
+            with self.assertRaises(ValueError):
+                factory.read_manifest(self.manifest_path)
+        for name in factory.ACCELERATION_SOURCES:
+            self.manifest['repository_sources'][name] = self.put(self.repo / name)
+        self.write_manifest()
+        factory.read_manifest(self.manifest_path)
+
     def test_inventory_means_layout_only_and_does_not_execute_a_model(self):
         out = io.StringIO()
         with patch.object(launcher.platform, 'system', return_value='Darwin'), \
@@ -106,6 +119,28 @@ class WorkerBundleTest(unittest.TestCase):
         self.manifest_path.write_bytes(original[:-1] + b', "reuse_adjacent_features": false}')
         with self.assertRaisesRegex(ValueError, 'Duplicate field'):
             factory.read_manifest(self.manifest_path)
+
+    def test_cuda_opt_in_requires_linux_and_exact_cuda_wheels(self):
+        self.manifest["linux_cuda_dino"] = True
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, "isolated Linux amd64 cu126"):
+            factory.read_manifest(self.manifest_path)
+
+        runtime = self.manifest["runtime"]
+        runtime.update(system="Linux", machine="x86_64", packages={
+            "torch": "2.8.0+cu126", "torchvision": "0.23.0+cu126",
+        })
+        self.manifest["linux_candidate"] = True
+        self.write_manifest()
+        manifest, _ = factory.read_manifest(self.manifest_path)
+        self.assertIs(manifest["linux_cuda_dino"], True)
+
+        for conflicting in ({"linux_candidate": False}, {"mac_fast_component_mps": True},
+                            {"runtime": {**runtime, "packages": {"torch": "2.8.0+cpu"}}}):
+            with self.subTest(conflicting=conflicting):
+                self.put(self.manifest_path, json.dumps({**self.manifest, **conflicting}).encode())
+                with self.assertRaisesRegex(ValueError, "isolated Linux amd64 cu126"):
+                    factory.read_manifest(self.manifest_path)
 
     def test_pace_target_is_bounded_and_only_loaded_from_the_pinned_profile(self):
         self.manifest['fast_pace_target_mps'] = 5.
@@ -184,6 +219,45 @@ class LinuxCandidateTest(unittest.TestCase):
         self.assertEqual(launcher._host_status('Linux','arm64',linux,linux=True), 'unqualified_host')
         self.assertEqual(launcher._host_status('Linux','amd64',linux,linux=True), 'manifest_host_mismatch')
 
+    def test_cuda_diagnostics_are_a_distinct_linux_profile(self):
+        runtime = {"system": "Linux", "machine": "x86_64"}
+        self.assertEqual(launcher._host_status("Linux", "x86_64", runtime, linux=True, cuda_dino=True),
+                         "explicit_linux_cuda_dino_diagnostic")
+        self.assertEqual(launcher._host_status("Linux", "x86_64", runtime, cuda_dino=True),
+                         "unqualified_host")
+
+    def test_cuda_profile_requires_exactly_one_device_and_disables_tf32(self):
+        cuda = SimpleNamespace(is_available=lambda: True, device_count=lambda: 1,
+                               get_device_name=lambda ordinal: "fixture GPU",
+                               get_device_capability=lambda ordinal: (8, 9))
+        matmul = SimpleNamespace(allow_tf32=True)
+        cudnn = SimpleNamespace(allow_tf32=True)
+        fake_torch = SimpleNamespace(cuda=cuda, version=SimpleNamespace(cuda="12.6"),
+                                     backends=SimpleNamespace(cuda=SimpleNamespace(matmul=matmul), cudnn=cudnn))
+        profile = factory._setup_cuda_dino(fake_torch)
+        self.assertEqual(profile["feature_return_device"], "cpu")
+        self.assertIs(matmul.allow_tf32, False)
+        self.assertIs(cudnn.allow_tf32, False)
+        cuda.device_count = lambda: 2
+        with self.assertRaisesRegex(RuntimeError, "exactly one"):
+            factory._setup_cuda_dino(fake_torch)
+
+    def test_cuda_scope_is_fixed_and_never_admits_a_regular_file_or_symlink(self):
+        with patch.object(launcher.Path, "lstat", return_value=SimpleNamespace(st_mode=0o020600)):
+            nodes = launcher._cuda_device_nodes()
+        with patch.object(launcher.Path, "lstat", return_value=SimpleNamespace(st_mode=0o120777)):
+            with self.assertRaisesRegex(RuntimeError, "without symlink"):
+                launcher._cuda_device_nodes()
+        with TemporaryDirectory() as work:
+            scratch = Path(work)
+            command = launcher._linux_command((), (), scratch, Path(sys.executable), ["worker.py"], cuda_nodes=nodes)
+            devices = [tuple(command[n+1:n+3]) for n, flag in enumerate(command) if flag == "--dev-bind"]
+            self.assertEqual(devices, [("/dev/nvidia0", "/dev/nvidia0"), ("/dev/nvidiactl", "/dev/nvidiactl"),
+                                       ("/dev/nvidia-uvm", "/dev/nvidia-uvm")])
+            self.assertIn("--unshare-all", command)
+            with self.assertRaisesRegex(ValueError, "Unexpected device scope"):
+                launcher._linux_command((), (), scratch, Path(sys.executable), [], cuda_nodes=("/dev",))
+
     def test_linux_worker_builds_readonly_mounts_no_host_network_or_evaluator_data(self):
         with TemporaryDirectory() as work:
             base = Path(work)
@@ -194,6 +268,7 @@ class LinuxCandidateTest(unittest.TestCase):
             params = launcher._linux_command((source,),(weights,),scratch,python,['worker.py'])
             self.assertIn('--unshare-all',params)
             self.assertIn('--die-with-parent',params)
+            self.assertNotIn('--dev-bind',params)
             self.assertEqual(params[params.index(str(weights))-1], '--ro-bind')
             self.assertEqual(params.count('--bind'),1)
             self.assertEqual(params[params.index('--bind')+1],str(scratch))
